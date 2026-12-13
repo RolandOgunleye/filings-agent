@@ -1,0 +1,5 @@
+.env
+.venv/
+edgar_cache.sqlite
+__pycache__/
+.pytest_cache/
