@@ -106,7 +106,9 @@ def find_fact(facts: dict, metric: str, end: str, accn: str | None = None) -> Fa
 
 
 def parse_amount(text: str) -> Amount | None:
-    m = AMOUNT_RE.search(text)
+    # skip years ("FY2023", "in 2024"): a bare 4-digit 19xx/20xx with no currency or scale isn't an amount
+    m = next((m for m in AMOUNT_RE.finditer(text)
+              if m["cur"] or m["cur2"] or m["scale"] or not re.fullmatch(r"(19|20)\d\d", m["num"])), None)
     if not m:
         return None
     num = m["num"].replace(",", "")

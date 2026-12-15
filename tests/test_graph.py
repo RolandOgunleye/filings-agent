@@ -1,0 +1,33 @@
+import asyncio
+
+from agents import graph as g
+
+
+def test_growth_check_uses_claim_precision():
+    # 391.035 / 383.285 - 1 = +2.02%
+    assert g.growth_check("revenue grew 2%", 391_035, 383_285)[0] == "verified"
+    assert g.growth_check("revenue grew 2.0%", 391_035, 383_285)[0] == "verified"
+    assert g.growth_check("revenue grew 2.5%", 391_035, 383_285)[0] == "mismatch"
+    assert g.growth_check("revenue fell 2%", 391_035, 383_285)[0] == "mismatch"
+    assert g.growth_check("revenue declined 3 percent", 97, 100)[0] == "verified"
+    assert g.growth_check("revenue was flat", 1, 1)[0] == "unverified"
+
+
+def test_citations_to_unknown_ids_are_flagged():
+    def c(ids):
+        return g.Claim(text="x", source_ids=ids, company="AAPL", fiscal_year=2024)
+    assert g.bad_citations([c(["a"]), c(["a", "zz"]), c([])], {"a"}) == ["zz", "x"]
+
+
+def test_growth_claim_needs_both_years_cited():
+    ev = [{"source_id": "f24", "fact": {"metric": "revenue", "fiscal_year": 2024, "value": 391_035, "restated_value": None}},
+          {"source_id": "f23", "fact": {"metric": "revenue", "fiscal_year": 2023, "value": 383_285, "restated_value": None}}]
+    claim = g.Claim(text="Revenue grew 2%", source_ids=["f24", "f23"], company="AAPL", fiscal_year=2024, metric="revenue")
+    out = asyncio.run(g.check(claim, {}, ev, config=None))
+    assert out.status == "verified", out.reason
+    one = asyncio.run(g.check(claim.model_copy(update={"source_ids": ["f24"]}), {}, ev, config=None))
+    assert one.status == "unverified"
+
+
+def test_no_subtasks_ends_early():
+    assert g.after_planner({"subtasks": []}) == g.END

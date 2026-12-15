@@ -78,3 +78,9 @@ def test_percentage_claim_is_unverified_not_mismatch():
     for claim in ("revenue grew 2%", "revenue rose 2 percent"):
         r = x.verify(FACTS, claim, "revenue", "2024-09-28", A24)
         assert r["status"] == "unverified", claim
+
+
+def test_years_are_not_amounts():
+    assert x.parse_amount("Apple's revenue in FY2024 was 391,035,000,000 USD.").value == 391_035e6
+    assert x.parse_amount("In 2024 revenue was $391.0 billion").value == 391e9
+    assert x.parse_amount("FY2024") is None

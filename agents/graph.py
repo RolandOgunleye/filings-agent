@@ -1,0 +1,251 @@
+"""LangGraph research agent: planner -> parallel researchers -> synthesizer -> verifier.
+
+Tools only fetch evidence (through the MCP server, a separate process). This graph interprets
+the question and claims; all arithmetic is plain Python, never the model.
+"""
+import asyncio
+import json
+import operator
+import os
+import re
+import sys
+from typing import Annotated, Literal, TypedDict
+
+from google import genai
+from google.genai import types
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
+from mcp import StdioServerParameters
+from mcp.client import Client
+from pydantic import BaseModel, Field
+
+from mcp_server.xbrl import METRICS
+
+# Gemini free tier; override if Google renames models (list them with genai.Client().models.list())
+WRITER = os.environ.get("WRITER_MODEL", "gemini-4-hydrogen")      # planner + synthesizer
+JUDGE = os.environ.get("JUDGE_MODEL", "gemini-3.5-flash-lite")   # a different model grades the writer's claims
+
+Metric = Literal[tuple(METRICS)]
+
+
+# ---------- state ----------
+
+class SubTask(BaseModel):
+    id: str
+    company: str = Field(description="Ticker (e.g. AAPL) or CIK. Never a company name.")
+    fiscal_year: int
+    query: str = Field(description="Words to search the annual filing for")
+    metrics: list[Metric] = Field(default_factory=list)
+
+
+class Plan(BaseModel):
+    subtasks: list[SubTask]
+    need_more_detail: str | None = Field(None, description="Set instead of subtasks when the question is unclear")
+
+
+class Claim(BaseModel):
+    text: str
+    source_ids: list[str]
+    company: str
+    fiscal_year: int
+    metric: Metric | None = Field(None, description="Set when the claim quotes a number for a metric")
+    status: str = "pending"
+    reason: str = ""
+
+
+class Report(BaseModel):
+    claims: list[Claim]
+
+
+class State(TypedDict, total=False):
+    question: str
+    subtasks: list[SubTask]
+    note: str
+    evidence: Annotated[list[dict], operator.add]
+    errors: Annotated[list[str], operator.add]
+    claims: list[Claim]
+
+
+_llm = None
+
+
+async def ask(model: str, schema, prompt: str):
+    global _llm
+    # reads GEMINI_API_KEY; created on first use so tests need no key. Free tier often returns 429/503: back off and retry
+    _llm = _llm or genai.Client(http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(
+        attempts=6, initial_delay=2, max_delay=60, http_status_codes=[429, 500, 503, 504])))
+    r = await _llm.aio.models.generate_content(
+        model=model, contents=prompt,
+        config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=schema))
+    if not isinstance(r.parsed, schema):
+        raise RuntimeError(f"{model} returned no valid {schema.__name__}: {(r.text or '')[:200]}")
+    return r.parsed
+
+
+async def call(config, name: str, args: dict) -> dict:
+    """One MCP tool call; returns the tool's JSON."""
+    r = await config["configurable"]["mcp"].call_tool(name, args)
+    text = r.content[0].text if r.content else ""
+    if r.is_error:
+        raise RuntimeError(f"{name}: {text}")
+    return json.loads(text)
+
+
+# ---------- nodes ----------
+
+async def planner(state: State):
+    plan = await ask(WRITER, Plan, (
+        "Split this analyst question about SEC annual filings into 1-6 research sub-tasks.\n"
+        f"Metrics with XBRL data: {', '.join(METRICS)}. For growth questions, add a sub-task for the prior year.\n"
+        "Use tickers. If the company or period can't be worked out, leave subtasks empty and say what's missing.\n\n"
+        f"Question: {state['question']}"))
+    return {"subtasks": plan.subtasks[:6], "note": plan.need_more_detail or ""}
+
+
+async def researcher(state: dict, config):
+    t: SubTask = state["subtask"]
+    ev, errs = [], []
+    try:
+        r = await call(config, "get_passages", {"company": t.company, "fiscal_year": t.fiscal_year, "query": t.query, "k": 6})
+        if r.get("status") == "ok":
+            ev += [{"source_id": p["id"], "text": p["text"], "url": p["url"]} for p in r["passages"]]
+        else:
+            errs.append(f"{t.id} passages: {r.get('reason')}")
+    except Exception as e:  # one failed tool must never crash the graph
+        errs.append(f"{t.id} passages: {e}")
+    for m in t.metrics:
+        try:
+            r = await call(config, "get_fact", {"company": t.company, "metric": m, "fiscal_year": t.fiscal_year})
+            if r.get("status") != "ok":
+                errs.append(f"{t.id} {m}: {r.get('reason')}")
+                continue
+            f = r["fact"]
+            ev.append({"source_id": f"xbrl:{f['accn']}:{m}:{f['end']}", "fact": f | {"fiscal_year": t.fiscal_year, "cik": r["company"]["cik"]},
+                       "text": f"{r['company']['ticker']} {m} FY{t.fiscal_year} = {f['value']:,.0f} {f['unit']}",
+                       "url": r["filing"]["url"]})
+        except Exception as e:
+            errs.append(f"{t.id} {m}: {e}")
+    return {"evidence": ev, "errors": errs}
+
+
+def bad_citations(claims: list[Claim], ids: set[str]) -> list[str]:
+    return [s for c in claims for s in c.source_ids if s not in ids] + [c.text for c in claims if not c.source_ids]
+
+
+async def synthesizer(state: State):
+    if not state.get("evidence"):
+        return {"claims": [], "errors": ["no evidence found; nothing to report"]}
+    ids = {e["source_id"] for e in state["evidence"]}
+    evidence = "\n".join(f"[{e['source_id']}] {e['text'][:1500]}" for e in state["evidence"])
+    prompt = (f"Question: {state['question']}\n\nEvidence:\n{evidence}\n\n"
+              "Answer as a list of claims. Each claim cites only ids from the evidence above. "
+              "Quote numbers as the evidence gives them; state growth as a percentage and cite both years' facts.")
+    report = await ask(WRITER, Report, prompt)
+    if bad := bad_citations(report.claims, ids):  # one retry, then drop what still cites nothing real
+        report = await ask(WRITER, Report, prompt + f"\n\nYour last answer cited ids that don't exist: {bad[:10]}. Use only listed ids.")
+    keep = [c for c in report.claims if c.source_ids and all(s in ids for s in c.source_ids)]
+    dropped = len(report.claims) - len(keep)
+    return {"claims": keep, "errors": [f"dropped {dropped} claim(s) citing unknown sources"] if dropped else []}
+
+
+PCT = re.compile(r"(-?\d+(?:\.\d+)?)\s*(?:%|per ?cent)", re.I)
+DOWN = re.compile(r"\b(fell|fall|declin\w*|decreas\w*|drop\w*|down|lower)\b", re.I)
+
+
+def growth_check(claim: str, current: float, prior: float) -> tuple[str, str]:
+    """Recompute YoY growth and compare at the claim's precision ("2%" covers 1.5% to 2.5%)."""
+    m = PCT.search(claim)
+    if not m or not prior:
+        return "unverified", "no percentage or no prior-year value"
+    stated = float(m[1]) * (-1 if DOWN.search(claim) and float(m[1]) > 0 else 1)
+    decimals = len(m[1].split(".")[1]) if "." in m[1] else 0
+    actual = (current - prior) / abs(prior) * 100
+    ok = abs(actual - stated) <= 0.5 * 10 ** -decimals
+    return ("verified" if ok else "mismatch"), f"computed {actual:+.2f}% from XBRL, claim says {stated:+g}%"
+
+
+def facts_for(evidence: list[dict], c: Claim) -> dict[int, float]:
+    """fiscal_year -> value of the claim's metric among the facts it cites."""
+    out = {}
+    for e in evidence:
+        f = e.get("fact")
+        if f and e["source_id"] in c.source_ids and f["metric"] == c.metric:
+            # shortcut: a later restatement stands in for the comparative in the next 10-K; pass accn to get_fact if they ever differ
+            out[f["fiscal_year"]] = f["restated_value"] if f["restated_value"] is not None else f["value"]
+    return out
+
+
+def cik_of(evidence: list[dict], c: Claim) -> str:
+    """The CIK from the claim's cited facts; the model's own company field may be a name, not a ticker."""
+    return next((str(e["fact"]["cik"]) for e in evidence if e.get("fact") and e["source_id"] in c.source_ids), c.company)
+
+
+class Judgement(BaseModel):
+    verdict: Literal["supported", "partially_supported", "unsupported"]
+    reason: str
+
+
+async def check(c: Claim, by_id: dict, evidence: list[dict], config) -> Claim:
+    c = c.model_copy()
+    try:
+        if c.metric and PCT.search(c.text):
+            vals = facts_for(evidence, c)
+            if c.fiscal_year in vals and c.fiscal_year - 1 in vals:
+                c.status, c.reason = growth_check(c.text, vals[c.fiscal_year], vals[c.fiscal_year - 1])
+            else:
+                c.status, c.reason = "unverified", "growth needs both years' XBRL facts cited"
+        elif c.metric:
+            r = await call(config, "check_claim", {"company": cik_of(evidence, c), "metric": c.metric,
+                                                   "fiscal_year": c.fiscal_year, "claim": c.text})
+            c.status, c.reason = r.get("status", "unverified"), r.get("reason", "")
+        else:
+            cited = "\n".join(f"[{s}] {by_id[s]['text'][:3000]}" for s in c.source_ids)
+            j = await ask(JUDGE, Judgement, f"Claim: {c.text}\n\nCited passages:\n{cited}\n\n"
+                                            "Do these passages alone support the claim?")
+            c.status = {"supported": "verified", "partially_supported": "partial", "unsupported": "unsupported"}[j.verdict]
+            c.reason = j.reason
+    except Exception as e:
+        c.status, c.reason = "unverified", f"check failed: {e}"
+    return c
+
+
+async def verifier(state: State, config):
+    by_id = {e["source_id"]: e for e in state["evidence"]}
+    claims = await asyncio.gather(*(check(c, by_id, state["evidence"], config) for c in state["claims"]))
+    return {"claims": list(claims)}
+
+
+def after_planner(state: State):
+    return [Send("researcher", {"subtask": t}) for t in state["subtasks"]] or END
+
+
+g = StateGraph(State)
+g.add_node("planner", planner)
+g.add_node("researcher", researcher)
+g.add_node("synthesizer", synthesizer)
+g.add_node("verifier", verifier)
+g.add_edge(START, "planner")
+g.add_conditional_edges("planner", after_planner, ["researcher", END])
+g.add_edge("researcher", "synthesizer")
+g.add_edge("synthesizer", "verifier")
+g.add_edge("verifier", END)
+graph = g.compile()
+
+
+async def run(question: str) -> State:
+    # One server process per run: parallel researchers share its rate limit and cache
+    # stdio passes only a safe subset of env vars by default; the server needs SEC_USER_AGENT
+    server = StdioServerParameters(command=sys.executable, args=["-m", "mcp_server.server"],
+                                   env=dict(os.environ), cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    async with Client(server) as mcp:
+        return await graph.ainvoke({"question": question}, {"configurable": {"mcp": mcp}})
+
+
+if __name__ == "__main__":
+    result = asyncio.run(run(" ".join(sys.argv[1:])))
+    if result.get("note"):
+        print("Need more detail:", result["note"])
+    for c in result.get("claims", []):
+        print(f"[{c.status}] {c.text}\n    {c.reason}\n    sources: {', '.join(c.source_ids)}")
+    for e in result.get("errors", []):
+        print("error:", e)
