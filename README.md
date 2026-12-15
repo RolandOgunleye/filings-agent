@@ -1,0 +1,130 @@
+# Verified Filings Research Agent
+
+A research assistant that answers analyst-style questions about public companies using their official SEC filings, and checks every claim before showing it.
+
+It breaks a question into sub-tasks, pulls filing sections and financial data through a custom MCP server, and writes a report in which every claim cites its sources. Each number is then compared **in code** against the company's XBRL data, and each sentence is checked against the passage it cites. Weak claims get one more round of research. Anything still unsupported is removed and reported as an error.
+
+> Research assistance, not investment advice. It never says whether to buy or sell anything.
+
+## Why
+
+Reading filings takes hours, and general-purpose chatbots confidently make up numbers. This tool is faster than reading and safer than a chatbot because it proves its claims.
+
+| Typical research agent | This project |
+|---|---|
+| Cites a web page somewhere near the claim | Cites the exact filing, year and section |
+| Numbers come from the model's text | Every number is checked in code against XBRL |
+| "Cited" is assumed to mean "supported" | A verifier checks each claim against its cited passage |
+
+## Example
+
+"How much did Apple's revenue grow in fiscal 2024?" returns three verified claims:
+
+- FY2024 revenue was $391,035M, which matches XBRL.
+- FY2023 revenue was $383,285M, which matches XBRL.
+- Revenue grew 2.02%, computed from the two XBRL values.
+
+Each claim is printed with its status (`verified`, `mismatch`, `unverified`…), the reason, and its source ids.
+
+## How it works
+
+```
+question
+   │
+   ▼
+Planner ──(no sub-tasks)──► "need more detail"
+   │ sub-tasks
+   ▼
+Researchers (parallel) ──MCP──► EDGAR MCP server ──► SEC EDGAR
+   │ evidence + source ids
+   ▼
+Synthesizer ──► claims, each citing source ids
+   │
+   ▼
+Verifier ──► numbers vs XBRL (in code), text vs cited passage
+   │   └─ weak claims: re-research once
+   ▼
+report + errors          (every run traced in LangSmith)
+```
+
+- **Planner** turns the question into structured sub-tasks (company, fiscal year, what to find).
+- **Researchers** run in parallel. Each one calls MCP tools and records evidence with a source id. A failed tool call becomes an error, not a crash.
+- **Synthesizer** writes claims. Claims that cite unknown sources are dropped.
+- **Verifier** checks each claim. Growth figures are computed in plain Python, never by the model. Mismatches are kept as real contradictions. Unsupported, partial or unverified claims go back to the researchers once.
+
+### MCP tools (`mcp_server/`)
+
+| Tool | What it does |
+|---|---|
+| `resolve_company` | Ticker or name → SEC CIK |
+| `get_passages` | Ranked passages from a 10-K's sections for a fiscal year |
+| `get_fact` | The XBRL value of a metric as reported in that year's annual filing |
+| `check_claim` | Compares a number quoted in a claim against XBRL |
+
+Supported metrics include revenue, net income, operating income and operating cash flow, with both US-GAAP and IFRS concepts. The EDGAR client stays under the SEC's 10 requests/second limit and caches responses.
+
+## Stack
+
+- **Agents:** LangGraph
+- **LLM:** Gemini (`google-genai`)
+- **Tools:** custom MCP server (official `mcp` Python SDK, stdio)
+- **Data:** SEC EDGAR filings and XBRL company facts
+- **Observability:** LangSmith
+- **Tests:** pytest
+
+## Setup
+
+Requires Python 3.11+.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows Git Bash: source .venv/Scripts/activate
+pip install -e . pytest
+cp .env.example .env             # then fill in the values
+```
+
+| Variable | Required | Notes |
+|---|---|---|
+| `SEC_USER_AGENT` | yes | `"AppName you@example.com"`. The SEC returns 403 without it |
+| `GEMINI_API_KEY` | yes | Free key from Google AI Studio |
+| `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` | no | Turns on tracing |
+
+## Usage
+
+```bash
+set -a; . ./.env; set +a
+python -m agents.graph "How much did Apple's revenue grow in fiscal 2024?"
+```
+
+The agent starts the MCP server itself as a child process. To run the server on its own, for example to connect it to another MCP client:
+
+```bash
+python -m mcp_server.server
+```
+
+## Tests
+
+```bash
+pytest
+```
+
+## Layout
+
+```
+agents/graph.py             LangGraph agent: planner, researchers, synthesizer, verifier
+mcp_server/server.py        MCP tools
+mcp_server/edgar_client.py  rate-limited, cached EDGAR HTTP client
+mcp_server/sections.py      filing index and 10-K section extraction
+mcp_server/xbrl.py          XBRL fact lookup and claim checking
+tests/                      pytest suite
+```
+
+## Roadmap
+
+- [x] EDGAR MCP server with XBRL verification
+- [x] LangGraph agent with a verify-and-retry loop
+- [x] LangSmith tracing; survives the MCP server dying mid-run
+- [ ] FastAPI service with a job queue (`POST /research`, `GET /jobs/{id}`, streamed progress)
+- [ ] Redis + Postgres, Docker Compose
+- [ ] Golden-set evals in CI
+- [ ] Web UI
