@@ -72,3 +72,9 @@ def test_verify_currency_and_unverified_paths():
     assert ok["status"] == "verified" and ok["fact"].taxonomy == "ifrs-full"
     assert x.verify(FACTS, "46%", "gross_margin", "2024-09-28", A24)["status"] == "unverified"
     assert x.verify(FACTS, "$391.0 billion", "revenue", "2024-09-28", A23)["status"] == "unverified"
+
+
+def test_percentage_claim_is_unverified_not_mismatch():
+    for claim in ("revenue grew 2%", "revenue rose 2 percent"):
+        r = x.verify(FACTS, claim, "revenue", "2024-09-28", A24)
+        assert r["status"] == "unverified", claim

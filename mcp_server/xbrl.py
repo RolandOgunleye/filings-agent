@@ -125,6 +125,8 @@ def verify(facts: dict, claim: str, metric: str, end: str, accn: str) -> dict:
     """
     if metric not in METRICS:
         return {"status": "unverified", "reason": f"no XBRL mapping for {metric!r} (ratios are not checked yet)"}
+    if "%" in claim or re.search(r"\bper ?cent\b", claim, re.I):
+        return {"status": "unverified", "reason": "percentages are checked by the agent loop, not against one fact"}
     amount = parse_amount(claim)
     if amount is None:
         return {"status": "unverified", "reason": "no number found in claim"}
