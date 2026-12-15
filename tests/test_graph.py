@@ -19,6 +19,20 @@ def test_citations_to_unknown_ids_are_flagged():
     assert g.bad_citations([c(["a"]), c(["a", "zz"]), c([])], {"a"}) == ["zz", "x"]
 
 
+def test_numeric_claim_gets_its_xbrl_facts_attached():
+    fact = {"metric": "revenue", "cik": 320193, "value": 1, "restated_value": None}
+    ev = [{"source_id": "p1", "text": "Item 7"},
+          {"source_id": "f24", "fact": fact | {"fiscal_year": 2024}},
+          {"source_id": "f23", "fact": fact | {"fiscal_year": 2023}},
+          {"source_id": "f22", "fact": fact | {"fiscal_year": 2022}}]
+    claim = g.Claim(text="Revenue was $391B", source_ids=["p1"], company="Apple", fiscal_year=2024, metric="revenue")
+    assert g.cite_facts(claim, ev).source_ids == ["p1", "f24"]
+    growth = claim.model_copy(update={"text": "Revenue grew 2%"})
+    assert g.cite_facts(growth, ev).source_ids == ["p1", "f24", "f23"]
+    two_companies = ev + [{"source_id": "m24", "fact": fact | {"fiscal_year": 2024, "cik": 789019}}]
+    assert g.cite_facts(claim, two_companies).source_ids == ["p1"]  # ambiguous: leave it alone
+
+
 def test_growth_claim_needs_both_years_cited():
     ev = [{"source_id": "f24", "fact": {"metric": "revenue", "fiscal_year": 2024, "value": 391_035, "restated_value": None}},
           {"source_id": "f23", "fact": {"metric": "revenue", "fiscal_year": 2023, "value": 383_285, "restated_value": None}}]

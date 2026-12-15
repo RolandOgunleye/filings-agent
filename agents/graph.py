@@ -133,6 +133,18 @@ async def researcher(state: dict, config):
     return {"evidence": ev, "errors": errs}
 
 
+def cite_facts(c: Claim, evidence: list[dict]) -> Claim:
+    """Attach the XBRL facts a numeric claim needs; the writer model sometimes cites only the prose passage."""
+    if not c.metric:
+        return c
+    years = {c.fiscal_year, c.fiscal_year - 1} if PCT.search(c.text) else {c.fiscal_year}
+    found = {e["source_id"]: e["fact"]["cik"] for e in evidence
+             if (f := e.get("fact")) and f["metric"] == c.metric and f["fiscal_year"] in years}
+    if len(set(found.values())) != 1:  # none, or several companies: can't tell which one the claim means
+        return c
+    return c.model_copy(update={"source_ids": list(dict.fromkeys(c.source_ids + list(found)))})
+
+
 def bad_citations(claims: list[Claim], ids: set[str]) -> list[str]:
     return [s for c in claims for s in c.source_ids if s not in ids] + [c.text for c in claims if not c.source_ids]
 
@@ -150,7 +162,7 @@ async def synthesizer(state: State):
     report = await ask(WRITER, Report, prompt)
     if bad := bad_citations(report.claims, ids):  # one retry, then drop what still cites nothing real
         report = await ask(WRITER, Report, prompt + f"\n\nYour last answer cited ids that don't exist: {bad[:10]}. Use only listed ids.")
-    keep = [c for c in report.claims if c.source_ids and all(s in ids for s in c.source_ids)]
+    keep = [cite_facts(c, state["evidence"]) for c in report.claims if c.source_ids and all(s in ids for s in c.source_ids)]
     dropped = len(report.claims) - len(keep)
     return {"claims": keep, "errors": [f"dropped {dropped} claim(s) citing unknown sources"] if dropped else []}
 
@@ -266,13 +278,23 @@ g.add_conditional_edges("verifier", after_verifier, ["researcher", END])
 graph = g.compile()
 
 
-async def run(question: str) -> State:
+async def run(question: str, on_progress=print) -> State:
     # One server process per run: parallel researchers share its rate limit and cache
     # stdio passes only a safe subset of env vars by default; the server needs SEC_USER_AGENT
     server = StdioServerParameters(command=sys.executable, args=["-m", "mcp_server.server"],
                                    env=dict(os.environ), cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     async with Client(server) as mcp:
-        return await graph.ainvoke({"question": question}, {"configurable": {"mcp": mcp}})
+        on_progress("planning")
+        state = {}
+        async for mode, chunk in graph.astream({"question": question}, {"configurable": {"mcp": mcp}},
+                                               stream_mode=['updates', 'values']):
+            if mode == "values":
+                state = chunk
+            elif "planner" in chunk:
+                on_progress(f"researching {len(chunk['planner']['subtasks'])} sub-tasks")
+            elif "synthesizer" in chunk:
+                on_progress(f"verifying {len(chunk['synthesizer']['claims'])} claims")
+        return state
 
 
 if __name__ == "__main__":
