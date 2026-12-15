@@ -31,3 +31,27 @@ def test_growth_claim_needs_both_years_cited():
 
 def test_no_subtasks_ends_early():
     assert g.after_planner({"subtasks": []}) == g.END
+
+
+def _claim(status, **kw):
+    return g.Claim(text="t", source_ids=["s"], company="AAPL", fiscal_year=2024, status=status, **kw)
+
+
+def test_weak_claims_get_one_retry_then_unsupported_are_removed(monkeypatch):
+    async def fake_check(c, *a):
+        return c
+    monkeypatch.setattr(g, "check", fake_check)
+    state = {"evidence": [], "claims": [_claim("verified"), _claim("unsupported"), _claim("mismatch")]}
+
+    first = asyncio.run(g.verifier(state, None))
+    assert [t.query for t in first["retry_subtasks"]] == ["t"]   # only the unsupported one; mismatch isn't retried
+    assert g.after_verifier(first)[0].node == "researcher"
+
+    last = asyncio.run(g.verifier(state | {"verify_rounds": first["verify_rounds"]}, None))
+    assert [c.status for c in last["claims"]] == ["verified", "mismatch"]
+    assert last["errors"] == ["removed unsupported claim: t"] and g.after_verifier(last) == g.END
+
+
+def test_growth_retry_fetches_prior_year_too():
+    c = _claim("unverified", metric="revenue").model_copy(update={"text": "revenue grew 2%"})
+    assert [(t.fiscal_year, t.metrics) for t in g.retry_tasks([c], [])] == [(2024, ["revenue"]), (2023, ["revenue"])]

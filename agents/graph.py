@@ -15,6 +15,7 @@ from google import genai
 from google.genai import types
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
+from langsmith import traceable
 from mcp import StdioServerParameters
 from mcp.client import Client
 from pydantic import BaseModel, Field
@@ -64,11 +65,14 @@ class State(TypedDict, total=False):
     evidence: Annotated[list[dict], operator.add]
     errors: Annotated[list[str], operator.add]
     claims: list[Claim]
+    verify_rounds: int
+    retry_subtasks: list[SubTask]
 
 
 _llm = None
 
 
+@traceable(run_type="llm")  # no-op unless LANGSMITH_TRACING=true
 async def ask(model: str, schema, prompt: str):
     global _llm
     # reads GEMINI_API_KEY; created on first use so tests need no key. Free tier often returns 429/503: back off and retry
@@ -82,6 +86,7 @@ async def ask(model: str, schema, prompt: str):
     return r.parsed
 
 
+@traceable(run_type="tool")
 async def call(config, name: str, args: dict) -> dict:
     """One MCP tool call; returns the tool's JSON."""
     r = await config["configurable"]["mcp"].call_tool(name, args)
@@ -135,11 +140,13 @@ def bad_citations(claims: list[Claim], ids: set[str]) -> list[str]:
 async def synthesizer(state: State):
     if not state.get("evidence"):
         return {"claims": [], "errors": ["no evidence found; nothing to report"]}
-    ids = {e["source_id"] for e in state["evidence"]}
-    evidence = "\n".join(f"[{e['source_id']}] {e['text'][:1500]}" for e in state["evidence"])
+    unique = {e["source_id"]: e for e in state["evidence"]}  # retries can fetch the same passage again
+    ids = set(unique)
+    evidence = "\n".join(f"[{e['source_id']}] {e['text'][:1500]}" for e in unique.values())
     prompt = (f"Question: {state['question']}\n\nEvidence:\n{evidence}\n\n"
               "Answer as a list of claims. Each claim cites only ids from the evidence above. "
-              "Quote numbers as the evidence gives them; state growth as a percentage and cite both years' facts.")
+              "Put at most one number in each claim. Quote numbers as the evidence gives them; "
+              "state growth as a percentage and cite both years' facts.")
     report = await ask(WRITER, Report, prompt)
     if bad := bad_citations(report.claims, ids):  # one retry, then drop what still cites nothing real
         report = await ask(WRITER, Report, prompt + f"\n\nYour last answer cited ids that don't exist: {bad[:10]}. Use only listed ids.")
@@ -209,14 +216,41 @@ async def check(c: Claim, by_id: dict, evidence: list[dict], config) -> Claim:
     return c
 
 
+RETRY = {"unsupported", "partial", "unverified"}  # "mismatch" is a real contradiction: report it, don't re-research it
+MAX_ROUNDS = 2
+
+
+def retry_tasks(claims: list[Claim], evidence: list[dict]) -> list[SubTask]:
+    """One narrow sub-task per weak claim: search for that claim's own words."""
+    out = []
+    for i, c in enumerate(claims):
+        if c.status not in RETRY:
+            continue
+        task = SubTask(id=f"retry{i}", company=cik_of(evidence, c), fiscal_year=c.fiscal_year,
+                       query=c.text, metrics=[c.metric] if c.metric else [])
+        out.append(task)
+        if c.metric and PCT.search(c.text):  # growth needs the prior year's fact too
+            out.append(task.model_copy(update={"id": f"retry{i}-prior", "fiscal_year": c.fiscal_year - 1}))
+    return out
+
+
 async def verifier(state: State, config):
     by_id = {e["source_id"]: e for e in state["evidence"]}
-    claims = await asyncio.gather(*(check(c, by_id, state["evidence"], config) for c in state["claims"]))
-    return {"claims": list(claims)}
+    claims = list(await asyncio.gather(*(check(c, by_id, state["evidence"], config) for c in state["claims"])))
+    rounds = state.get("verify_rounds", 0) + 1
+    if rounds < MAX_ROUNDS and (retry := retry_tasks(claims, state["evidence"])):
+        return {"claims": claims, "verify_rounds": rounds, "retry_subtasks": retry}
+    kept = [c for c in claims if c.status != "unsupported"]  # last round: drop what still has no support
+    removed = [f"removed unsupported claim: {c.text}" for c in claims if c.status == "unsupported"]
+    return {"claims": kept, "verify_rounds": rounds, "retry_subtasks": [], "errors": removed}
 
 
 def after_planner(state: State):
     return [Send("researcher", {"subtask": t}) for t in state["subtasks"]] or END
+
+
+def after_verifier(state: State):
+    return [Send("researcher", {"subtask": t}) for t in state.get("retry_subtasks", [])] or END
 
 
 g = StateGraph(State)
@@ -228,7 +262,7 @@ g.add_edge(START, "planner")
 g.add_conditional_edges("planner", after_planner, ["researcher", END])
 g.add_edge("researcher", "synthesizer")
 g.add_edge("synthesizer", "verifier")
-g.add_edge("verifier", END)
+g.add_conditional_edges("verifier", after_verifier, ["researcher", END])
 graph = g.compile()
 
 
