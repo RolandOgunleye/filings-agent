@@ -45,6 +45,15 @@ def test_finished_job_is_done_with_progress(client, monkeypatch):
     assert job["result"] == {"claims": [], "errors": ["none"]}
 
 
+def test_events_stream_progress_then_final_status(client, monkeypatch):
+    fake_agent(monkeypatch)
+    job_id = client.post("/research", params={"question": "Apple revenue?"}).json()["job_id"]
+    r = client.get(f"/jobs/{job_id}/events")
+    assert r.headers["content-type"].startswith("text/event-stream")
+    assert r.text == 'data: "planning"\n\ndata: "done"\n\n'
+    assert client.get("/jobs/nope/events").status_code == 404
+
+
 def test_crashing_agent_marks_job_failed(client, monkeypatch):
     fake_agent(monkeypatch, crash="Gemini down")
     job = submit(client)

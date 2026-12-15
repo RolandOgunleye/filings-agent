@@ -1,6 +1,8 @@
+import asyncio
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi.sse import EventSourceResponse
 
 from agents.graph import run
 
@@ -27,8 +29,28 @@ async def research(question: str, background: BackgroundTasks):
     return {"job_id": job_id}
 
 
-@app.get("/jobs/{job_id}")
-async def get_job(job_id: str):
+def find_job(job_id: str) -> dict:
+    # a dependency runs before the endpoint, so the 404 goes out before a stream starts
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="job not found")
     return jobs[job_id]
+
+
+@app.get("/jobs/{job_id}")
+async def get_job(job: dict = Depends(find_job)):
+    return job
+
+
+@app.get("/jobs/{job_id}/events", response_class=EventSourceResponse)
+async def job_events(job: dict = Depends(find_job)):
+    sent = 0
+    while True:
+        finished = job["status"] in ("done", "failed")  # read before sending: anything appended later is caught next loop
+        new = job["progress"][sent:]
+        for msg in new:
+            yield msg
+        sent += len(new)
+        if finished:
+            yield job["status"]
+            return
+        await asyncio.sleep(0.5)
