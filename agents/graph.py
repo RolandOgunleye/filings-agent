@@ -11,6 +11,7 @@ import re
 import sys
 from typing import Annotated, Literal, TypedDict
 
+import httpx
 from google import genai
 from google.genai import types
 from langgraph.graph import END, START, StateGraph
@@ -22,9 +23,12 @@ from pydantic import BaseModel, Field
 
 from mcp_server.xbrl import METRICS
 
-# Gemini free tier; override if Google renames models (list them with genai.Client().models.list())
-WRITER = os.environ.get("WRITER_MODEL", "gemini-4-hydrogen")      # planner + synthesizer
-JUDGE = os.environ.get("JUDGE_MODEL", "gemini-3.5-flash-lite")   # a different model grades the writer's claims
+# ollama (default): local, free, no rate limits. gemini: free tier, 20 requests/day on the writer model
+PROVIDER = os.environ.get("LLM_PROVIDER", "ollama")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+_DEFAULTS = {"ollama": ("qwen3:4b", "gemma3:4b"), "gemini": ("gemini-4-hydrogen", "gemini-3.5-flash-lite")}
+WRITER = os.environ.get("WRITER_MODEL", _DEFAULTS[PROVIDER][0])  # planner + synthesizer
+JUDGE = os.environ.get("JUDGE_MODEL", _DEFAULTS[PROVIDER][1])    # a different model grades the writer's claims
 
 Metric = Literal[tuple(METRICS)]
 
@@ -74,6 +78,8 @@ _llm = None
 
 @traceable(run_type="llm")  # no-op unless LANGSMITH_TRACING=true
 async def ask(model: str, schema, prompt: str):
+    if PROVIDER == "ollama":
+        return await ask_ollama(model, schema, prompt)
     global _llm
     # reads GEMINI_API_KEY; created on first use so tests need no key. Free tier often returns 429/503: back off and retry
     _llm = _llm or genai.Client(http_options=types.HttpOptions(timeout=120_000, retry_options=types.HttpRetryOptions(
@@ -84,6 +90,20 @@ async def ask(model: str, schema, prompt: str):
     if not isinstance(r.parsed, schema):
         raise RuntimeError(f"{model} returned no valid {schema.__name__}: {(r.text or '')[:200]}")
     return r.parsed
+
+
+async def ask_ollama(model: str, schema, prompt: str):
+    # format = the JSON schema: Ollama constrains decoding to it, like Gemini's response_schema
+    # num_ctx: Ollama's 4k default silently cuts the synthesizer's evidence; 16k still fits a 4b model on a 6 GB GPU
+    async with httpx.AsyncClient(timeout=600) as http:  # local models on a laptop GPU are slow, not stuck
+        r = await http.post(f"{OLLAMA_URL}/api/chat", json={
+            "model": model, "messages": [{"role": "user", "content": prompt}], "stream": False,
+            "format": schema.model_json_schema(), "think": False, "options": {"temperature": 0, "num_ctx": 16384}})
+    r.raise_for_status()
+    try:
+        return schema.model_validate_json(r.json()["message"]["content"])
+    except ValueError as e:
+        raise RuntimeError(f"{model} returned no valid {schema.__name__}: {e}") from e
 
 
 @traceable(run_type="tool")
@@ -107,9 +127,22 @@ async def planner(state: State):
     return {"subtasks": plan.subtasks[:6], "note": plan.need_more_detail or ""}
 
 
+async def company_id(config, company: str) -> str:
+    """Tickers and CIKs pass through. Small models often write a name ('Apple') despite the prompt:
+    resolve it and take the best-ranked candidate's CIK instead of failing every tool call."""
+    if company.isdigit() or company.isupper() and " " not in company and len(company) <= 6:
+        return company
+    hits = (await call(config, "resolve_company", {"query": company})).get("candidates", [])
+    return str(hits[0]["cik"]) if hits else company  # no hit: let the tools report not_found
+
+
 async def researcher(state: dict, config):
     t: SubTask = state["subtask"]
     ev, errs = [], []
+    try:
+        t = t.model_copy(update={"company": await company_id(config, t.company)})
+    except Exception as e:  # resolving is best effort; the tools below report a bad company
+        errs.append(f"{t.id} resolve: {e}")
     try:
         r = await call(config, "get_passages", {"company": t.company, "fiscal_year": t.fiscal_year, "query": t.query, "k": 6})
         if r.get("status") == "ok":

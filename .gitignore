@@ -4,3 +4,4 @@ edgar_cache.sqlite
 __pycache__/
 .pytest_cache/
 .vibe-wise/
+*.egg-info/

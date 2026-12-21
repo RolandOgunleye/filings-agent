@@ -1,0 +1,19 @@
+name: evals
+# real LLM calls: run by hand or weekly, never on every push
+on:
+  workflow_dispatch:
+  schedule: [{cron: "0 6 * * 1"}]  # Mondays 06:00 UTC
+jobs:
+  golden-set:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LLM_PROVIDER: gemini  # no GPU on CI runners; a weekly run fits the free tier
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - run: pip install -e .
+      - run: python -m evals.run

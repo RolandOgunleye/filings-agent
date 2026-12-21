@@ -1,0 +1,26 @@
+[
+  {
+    "id": "apple-growth",
+    "question": "How much did Apple's revenue grow in fiscal 2024?",
+    "company": ["AAPL", "Apple", "320193"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2024}, {"metric": "revenue", "fiscal_year": 2023}]
+  },
+  {
+    "id": "cnq-revenue-cad",
+    "question": "What was Canadian Natural Resources' revenue in fiscal 2024?",
+    "company": ["CNQ", "Canadian Natural", "1017413"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2024}]
+  },
+  {
+    "id": "msft-net-income",
+    "question": "What was Microsoft's net income in fiscal 2024?",
+    "company": ["MSFT", "Microsoft", "789019"],
+    "expect": [{"metric": "net_income", "fiscal_year": 2024}]
+  },
+  {
+    "id": "no-such-year",
+    "question": "What was Apple's revenue in fiscal 2050?",
+    "company": ["AAPL", "Apple", "320193"],
+    "expect": []
+  }
+]

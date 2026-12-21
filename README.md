@@ -66,7 +66,7 @@ Supported metrics include revenue, net income, operating income and operating ca
 ## Stack
 
 - **Agents:** LangGraph
-- **LLM:** Gemini (`google-genai`)
+- **LLM:** local models through Ollama by default (`qwen3:4b` writes, `gemma3:4b` judges); Gemini (`google-genai`) optional
 - **Tools:** custom MCP server (official `mcp` Python SDK, stdio)
 - **Data:** SEC EDGAR filings and XBRL company facts
 - **API:** FastAPI; job records in Postgres (`psycopg`), job queue in Redis
@@ -84,10 +84,18 @@ pip install -e . pytest
 cp .env.example .env             # then fill in the values
 ```
 
+For the default local models, install [Ollama](https://ollama.com) and pull them (about 6 GB; runs on a 6 GB GPU):
+
+```bash
+ollama pull qwen3:4b && ollama pull gemma3:4b
+```
+
 | Variable | Required | Notes |
 |---|---|---|
 | `SEC_USER_AGENT` | yes | `"AppName you@example.com"`. The SEC returns 403 without it |
-| `GEMINI_API_KEY` | yes | Free key from Google AI Studio |
+| `LLM_PROVIDER` | no | `ollama` (default) or `gemini` |
+| `GEMINI_API_KEY` | with Gemini | Free key from Google AI Studio (20 requests/day on the writer model) |
+| `WRITER_MODEL`, `JUDGE_MODEL`, `OLLAMA_URL` | no | Override the models or the Ollama address |
 | `DATABASE_URL` | no | Defaults to the Compose Postgres, `postgresql://filings:filings@localhost:55432/filings` |
 | `REDIS_URL` | no | Defaults to the Compose Redis, `redis://localhost:6379` |
 | `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` | no | Turns on tracing |
@@ -123,6 +131,17 @@ The API only queues jobs, so nothing runs without a worker. A job left `running`
 pytest
 ```
 
+### Evals
+
+`evals/golden.json` holds questions with known answers. A case passes when every expected fact comes back as a verified claim about the right company; the no-answer case passes only if nothing is verified.
+
+```bash
+python -m evals.run                 # all cases, real LLM calls
+python -m evals.run apple-growth    # one case
+```
+
+CI runs `pytest` on every push and the evals weekly or on demand (Actions → evals → Run workflow), with Gemini. Add `GEMINI_API_KEY` and `SEC_USER_AGENT` as repository secrets.
+
 ## Layout
 
 ```
@@ -134,6 +153,7 @@ mcp_server/xbrl.py          XBRL fact lookup and claim checking
 app/main.py                 FastAPI job API and SSE progress
 app/store.py                job records in Postgres
 app/worker.py               Redis queue worker that runs the agent
+evals/                      golden set, scorer, runner
 tests/                      pytest suite
 ```
 
@@ -145,5 +165,5 @@ tests/                      pytest suite
 - [x] FastAPI service with a job queue (`POST /research`, `GET /jobs/{id}`, streamed progress)
 - [x] Postgres job store, Docker Compose
 - [x] Redis job queue with a separate worker process
-- [ ] Golden-set evals in CI
+- [x] Golden-set evals in CI
 - [ ] Web UI

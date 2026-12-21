@@ -97,3 +97,23 @@ def test_slow_threaded_progress_callback_does_not_stall_run(monkeypatch):
     state = asyncio.run(asyncio.wait_for(g.run("q", on_progress=slow), timeout=5))
     assert state == {"claims": ["ok"]}
     assert seen == ["planning", "researching 2 sub-tasks", "verifying 1 claims"]
+
+
+def test_company_names_resolve_to_the_best_candidate_cik():
+    calls = []
+
+    class FakeResult:
+        is_error = False
+        def __init__(self, text):
+            self.content = [type("C", (), {"text": text})()]
+
+    class FakeMCP:
+        async def call_tool(self, name, args):
+            calls.append(args["query"])
+            return FakeResult('{"status": "ok", "candidates": [{"cik": 320193, "ticker": "AAPL"}, {"cik": 1418121}]}')
+
+    config = {"configurable": {"mcp": FakeMCP()}}
+    assert asyncio.run(g.company_id(config, "Apple Inc.")) == "320193"
+    assert asyncio.run(g.company_id(config, "AAPL")) == "AAPL"      # tickers and CIKs skip the lookup
+    assert asyncio.run(g.company_id(config, "320193")) == "320193"
+    assert calls == ["Apple Inc."]
