@@ -117,3 +117,22 @@ def test_company_names_resolve_to_the_best_candidate_cik():
     assert asyncio.run(g.company_id(config, "AAPL")) == "AAPL"      # tickers and CIKs skip the lookup
     assert asyncio.run(g.company_id(config, "320193")) == "320193"
     assert calls == ["Apple Inc."]
+
+
+def test_growth_questions_always_fetch_the_prior_year():
+    t = g.SubTask(id="a", company="AAPL", fiscal_year=2024, query="revenue", metrics=["revenue"])
+    assert [x.fiscal_year for x in g.add_prior_years("How much did revenue grow?", [t])] == [2024, 2023]
+    assert [x.fiscal_year for x in g.add_prior_years("What was revenue?", [t])] == [2024]
+
+
+def test_facts_the_writer_skipped_become_claims_and_growth_is_computed():
+    def fact(y, v):
+        return {"source_id": f"f{y}", "text": f"AAPL revenue FY{y} = {v}",
+                "fact": {"metric": "revenue", "fiscal_year": y, "cik": 320193, "value": v, "restated_value": None}}
+    ev = [fact(2024, 391_035), fact(2023, 383_285)]
+    said = [g.Claim(text="revenue was 391,035", source_ids=["f2024"], company="AAPL", fiscal_year=2024, metric="revenue")]
+    added = g.fact_claims(ev, said)
+    assert sorted(c.text for c in added) == ["AAPL revenue FY2023 = 383285", "revenue changed +2.0% from FY2023 to FY2024"]
+    growth = next(c for c in added if "%" in c.text)
+    assert g.growth_check(growth.text, 391_035, 383_285)[0] == "verified"
+    assert g.facts_for(ev, growth) == {2024: 391_035, 2023: 383_285}

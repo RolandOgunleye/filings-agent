@@ -124,7 +124,19 @@ async def planner(state: State):
         f"Metrics with XBRL data: {', '.join(METRICS)}. For growth questions, add a sub-task for the prior year.\n"
         "Use tickers. If the company or period can't be worked out, leave subtasks empty and say what's missing.\n\n"
         f"Question: {state['question']}"))
-    return {"subtasks": plan.subtasks[:6], "note": plan.need_more_detail or ""}
+    return {"subtasks": add_prior_years(state["question"], plan.subtasks[:6]), "note": plan.need_more_detail or ""}
+
+
+GROWTH = re.compile(r"\b(grow|growth|grew|chang\w*|increas\w*|decreas\w*|declin\w*|compar\w*)\b", re.I)
+
+
+def add_prior_years(question: str, tasks: list[SubTask]) -> list[SubTask]:
+    """Growth needs last year too; small models forget the prompt's rule, so enforce it here."""
+    if not GROWTH.search(question):
+        return tasks
+    have = {(t.company, t.fiscal_year) for t in tasks}
+    return tasks + [t.model_copy(update={"id": f"{t.id}-prior", "fiscal_year": t.fiscal_year - 1})
+                    for t in tasks if t.metrics and (t.company, t.fiscal_year - 1) not in have]
 
 
 async def company_id(config, company: str) -> str:
@@ -197,7 +209,26 @@ async def synthesizer(state: State):
         report = await ask(WRITER, Report, prompt + f"\n\nYour last answer cited ids that don't exist: {bad[:10]}. Use only listed ids.")
     keep = [cite_facts(c, state["evidence"]) for c in report.claims if c.source_ids and all(s in ids for s in c.source_ids)]
     dropped = len(report.claims) - len(keep)
+    keep += fact_claims(state["evidence"], keep)
     return {"claims": keep, "errors": [f"dropped {dropped} claim(s) citing unknown sources"] if dropped else []}
+
+
+def fact_claims(evidence: list[dict], claims: list[Claim]) -> list[Claim]:
+    """Claims built straight from fetched XBRL facts the writer left out, plus growth computed here
+    when both years are there. The writer still adds the prose; numbers never depend on it."""
+    facts = {(f["metric"], f["fiscal_year"], str(f["cik"])): e for e in evidence if (f := e.get("fact"))}
+    said = {(c.metric, c.fiscal_year, bool(PCT.search(c.text))) for c in claims}
+    out = []
+    for (m, y, cik), e in facts.items():
+        if (m, y, False) not in said:
+            out.append(Claim(text=e["text"], source_ids=[e["source_id"]], company=cik, fiscal_year=y, metric=m))
+        p = facts.get((m, y - 1, cik))
+        if p and (m, y, True) not in said:
+            cur, prior = (x["fact"]["restated_value"] if x["fact"]["restated_value"] is not None else x["fact"]["value"] for x in (e, p))
+            if prior:
+                out.append(Claim(text=f"{m} changed {(cur - prior) / abs(prior) * 100:+.1f}% from FY{y - 1} to FY{y}",
+                                 source_ids=[p["source_id"], e["source_id"]], company=cik, fiscal_year=y, metric=m))
+    return out
 
 
 PCT = re.compile(r"(-?\d+(?:\.\d+)?)\s*(?:%|per ?cent)", re.I)
