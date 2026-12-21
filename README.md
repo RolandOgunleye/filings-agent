@@ -69,7 +69,7 @@ Supported metrics include revenue, net income, operating income and operating ca
 - **LLM:** Gemini (`google-genai`)
 - **Tools:** custom MCP server (official `mcp` Python SDK, stdio)
 - **Data:** SEC EDGAR filings and XBRL company facts
-- **API:** FastAPI, job records in Postgres (`psycopg`)
+- **API:** FastAPI; job records in Postgres (`psycopg`), job queue in Redis
 - **Observability:** LangSmith
 - **Tests:** pytest
 
@@ -89,6 +89,7 @@ cp .env.example .env             # then fill in the values
 | `SEC_USER_AGENT` | yes | `"AppName you@example.com"`. The SEC returns 403 without it |
 | `GEMINI_API_KEY` | yes | Free key from Google AI Studio |
 | `DATABASE_URL` | no | Defaults to the Compose Postgres, `postgresql://filings:filings@localhost:55432/filings` |
+| `REDIS_URL` | no | Defaults to the Compose Redis, `redis://localhost:6379` |
 | `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` | no | Turns on tracing |
 
 ## Usage
@@ -104,12 +105,15 @@ The agent starts the MCP server itself as a child process. To run the server on 
 python -m mcp_server.server
 ```
 
-To run the API (needs Docker for Postgres):
+To run the API (needs Docker for Postgres and Redis), start the API and a worker in two terminals:
 
 ```bash
 docker compose up -d
-uvicorn app.main:app
+uvicorn app.main:app      # accepts questions, queues job ids in Redis
+python -m app.worker      # pops job ids and runs the agent
 ```
+
+The API only queues jobs, so nothing runs without a worker. A job left `running` by a worker that died is queued again when a worker starts.
 
 `POST /research?question=...` returns a `job_id`. `GET /jobs/{id}` returns the job, and `GET /jobs/{id}/events` streams its progress over SSE. Try it at http://localhost:8000/docs.
 
@@ -129,6 +133,7 @@ mcp_server/sections.py      filing index and 10-K section extraction
 mcp_server/xbrl.py          XBRL fact lookup and claim checking
 app/main.py                 FastAPI job API and SSE progress
 app/store.py                job records in Postgres
+app/worker.py               Redis queue worker that runs the agent
 tests/                      pytest suite
 ```
 
@@ -139,6 +144,6 @@ tests/                      pytest suite
 - [x] LangSmith tracing; survives the MCP server dying mid-run
 - [x] FastAPI service with a job queue (`POST /research`, `GET /jobs/{id}`, streamed progress)
 - [x] Postgres job store, Docker Compose
-- [ ] Redis
+- [x] Redis job queue with a separate worker process
 - [ ] Golden-set evals in CI
 - [ ] Web UI

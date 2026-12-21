@@ -1,14 +1,12 @@
 import asyncio
 from contextlib import asynccontextmanager
-from functools import partial
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
-from fastapi.encoders import jsonable_encoder
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.sse import EventSourceResponse
 
-from agents.graph import run
 from app import store
+from app.worker import QUEUE, queue
 
 
 @asynccontextmanager
@@ -20,28 +18,11 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 
 
-def root_error(e: BaseException) -> str:
-    # LangGraph runs nodes in a TaskGroup, which wraps the real error (e.g. Gemini 429) in an ExceptionGroup
-    while isinstance(e, BaseExceptionGroup) and len(e.exceptions) == 1:
-        e = e.exceptions[0]
-    return str(e)
-
-
-async def work(job_id: str):
-    await store.update(job_id, status="running")
-    try:
-        job = await store.get(job_id)
-        result = await run(job["question"], on_progress=partial(store.add_progress, job_id))
-        await store.update(job_id, status="done", result=jsonable_encoder(result))  # claims are pydantic, not JSON
-    except Exception as e:  # noqa: BLE001 — any crash must end as a failed job, not a stuck "running" one
-        await store.update(job_id, status="failed", error=root_error(e))
-
-
 @app.post("/research", status_code=202)
-async def research(question: str, background: BackgroundTasks):
+async def research(question: str):
     job_id = uuid4().hex
-    await store.create(job_id, {"status": "queued", "question": question, "progress": []})
-    background.add_task(work, job_id)
+    await store.create(job_id, {"status": "queued", "question": question, "progress": []})  # record first, so the worker finds it
+    await queue.lpush(QUEUE, job_id)  # the worker process (python -m app.worker) runs it
     return {"job_id": job_id}
 
 

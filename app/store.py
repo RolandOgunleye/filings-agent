@@ -40,6 +40,16 @@ async def add_progress(job_id: str, msg: str):
               (Jsonb([msg]), job_id))
 
 
+async def running_ids() -> list[str]:
+    rows = await asyncio.to_thread(all_rows, "SELECT id FROM jobs WHERE job->>'status' = 'running'")
+    return [r[0] for r in rows]
+
+
+def all_rows(sql: str):
+    with psycopg.connect(DSN, autocommit=True) as conn:
+        return conn.execute(sql).fetchall()
+
+
 async def get(job_id: str) -> dict | None:
     row = await run("SELECT job FROM jobs WHERE id = %s", (job_id,))
     return row[0] if row else None
