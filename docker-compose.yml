@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: filings
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-filings}  # local dev only; set a real one anywhere shared
+      POSTGRES_DB: filings
+    ports:
+      - "55432:5432"  # 5432 and 5433 are taken by local Postgres installs
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  pgdata:

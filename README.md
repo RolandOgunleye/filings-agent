@@ -69,6 +69,7 @@ Supported metrics include revenue, net income, operating income and operating ca
 - **LLM:** Gemini (`google-genai`)
 - **Tools:** custom MCP server (official `mcp` Python SDK, stdio)
 - **Data:** SEC EDGAR filings and XBRL company facts
+- **API:** FastAPI, job records in Postgres (`psycopg`)
 - **Observability:** LangSmith
 - **Tests:** pytest
 
@@ -87,6 +88,7 @@ cp .env.example .env             # then fill in the values
 |---|---|---|
 | `SEC_USER_AGENT` | yes | `"AppName you@example.com"`. The SEC returns 403 without it |
 | `GEMINI_API_KEY` | yes | Free key from Google AI Studio |
+| `DATABASE_URL` | no | Defaults to the Compose Postgres, `postgresql://filings:filings@localhost:55432/filings` |
 | `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` | no | Turns on tracing |
 
 ## Usage
@@ -102,6 +104,15 @@ The agent starts the MCP server itself as a child process. To run the server on 
 python -m mcp_server.server
 ```
 
+To run the API (needs Docker for Postgres):
+
+```bash
+docker compose up -d
+uvicorn app.main:app
+```
+
+`POST /research?question=...` returns a `job_id`. `GET /jobs/{id}` returns the job, and `GET /jobs/{id}/events` streams its progress over SSE. Try it at http://localhost:8000/docs.
+
 ## Tests
 
 ```bash
@@ -116,6 +127,8 @@ mcp_server/server.py        MCP tools
 mcp_server/edgar_client.py  rate-limited, cached EDGAR HTTP client
 mcp_server/sections.py      filing index and 10-K section extraction
 mcp_server/xbrl.py          XBRL fact lookup and claim checking
+app/main.py                 FastAPI job API and SSE progress
+app/store.py                job records in Postgres
 tests/                      pytest suite
 ```
 
@@ -124,7 +137,8 @@ tests/                      pytest suite
 - [x] EDGAR MCP server with XBRL verification
 - [x] LangGraph agent with a verify-and-retry loop
 - [x] LangSmith tracing; survives the MCP server dying mid-run
-- [ ] FastAPI service with a job queue (`POST /research`, `GET /jobs/{id}`, streamed progress)
-- [ ] Redis + Postgres, Docker Compose
+- [x] FastAPI service with a job queue (`POST /research`, `GET /jobs/{id}`, streamed progress)
+- [x] Postgres job store, Docker Compose
+- [ ] Redis
 - [ ] Golden-set evals in CI
 - [ ] Web UI

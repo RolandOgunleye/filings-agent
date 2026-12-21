@@ -4,18 +4,36 @@ from fastapi.testclient import TestClient
 import app.main as api
 
 
+class FakeStore:
+    """Same functions as app.store, kept in a dict, so tests need no Postgres."""
+    def __init__(self):
+        self.jobs = {}
+
+    async def create(self, job_id, job):
+        self.jobs[job_id] = job
+
+    async def update(self, job_id, **fields):
+        self.jobs[job_id].update(fields)
+
+    async def add_progress(self, job_id, msg):
+        self.jobs[job_id]["progress"].append(msg)
+
+    async def get(self, job_id):
+        return self.jobs.get(job_id)
+
+
 @pytest.fixture
-def client():
-    api.jobs.clear()  # each test starts with no jobs
-    return TestClient(api.app)
+def client(monkeypatch):
+    monkeypatch.setattr(api, "store", FakeStore())  # each test starts with no jobs
+    return TestClient(api.app)  # not used as a context manager, so the lifespan (store.init) never runs
 
 
 def fake_agent(monkeypatch, result=None, crash=None):
     """Replace the real agent so tests need no Gemini key, network, or quota."""
-    async def run(question, on_progress=print):
-        on_progress("planning")
+    async def run(question, on_progress):
+        await on_progress("planning")
         if crash:
-            raise RuntimeError(crash)
+            raise ExceptionGroup("unhandled errors in a TaskGroup", [RuntimeError(crash)])
         return result or {"claims": [], "errors": []}
     monkeypatch.setattr(api, "run", run)
 

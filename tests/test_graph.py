@@ -69,3 +69,31 @@ def test_weak_claims_get_one_retry_then_unsupported_are_removed(monkeypatch):
 def test_growth_retry_fetches_prior_year_too():
     c = _claim("unverified", metric="revenue").model_copy(update={"text": "revenue grew 2%"})
     assert [(t.fiscal_year, t.metrics) for t in g.retry_tasks([c], [])] == [(2024, ["revenue"]), (2023, ["revenue"])]
+
+
+def test_slow_threaded_progress_callback_does_not_stall_run(monkeypatch):
+    """A progress callback that blocks in a thread (like the Postgres store) must not hang the agent."""
+    import time
+
+    class FakeClient:
+        def __init__(self, server): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *exc): pass
+
+    class FakeGraph:
+        async def astream(self, *args, **kwargs):
+            yield "updates", {"planner": {"subtasks": [1, 2]}}
+            yield "updates", {"synthesizer": {"claims": [1]}}
+            yield "values", {"claims": ["ok"]}
+
+    monkeypatch.setattr(g, "Client", FakeClient)
+    monkeypatch.setattr(g, "graph", FakeGraph())
+    seen = []
+
+    async def slow(msg):
+        await asyncio.to_thread(time.sleep, 0.2)
+        seen.append(msg)
+
+    state = asyncio.run(asyncio.wait_for(g.run("q", on_progress=slow), timeout=5))
+    assert state == {"claims": ["ok"]}
+    assert seen == ["planning", "researching 2 sub-tasks", "verifying 1 claims"]

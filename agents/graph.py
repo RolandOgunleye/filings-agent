@@ -76,7 +76,7 @@ _llm = None
 async def ask(model: str, schema, prompt: str):
     global _llm
     # reads GEMINI_API_KEY; created on first use so tests need no key. Free tier often returns 429/503: back off and retry
-    _llm = _llm or genai.Client(http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(
+    _llm = _llm or genai.Client(http_options=types.HttpOptions(timeout=120_000, retry_options=types.HttpRetryOptions(
         attempts=6, initial_delay=2, max_delay=60, http_status_codes=[429, 500, 503, 504])))
     r = await _llm.aio.models.generate_content(
         model=model, contents=prompt,
@@ -278,22 +278,27 @@ g.add_conditional_edges("verifier", after_verifier, ["researcher", END])
 graph = g.compile()
 
 
-async def run(question: str, on_progress=print) -> State:
+async def print_progress(msg: str):
+    print(msg)
+
+
+async def run(question: str, on_progress=print_progress) -> State:
+    """on_progress is awaited, so a caller can write progress to a database."""
     # One server process per run: parallel researchers share its rate limit and cache
     # stdio passes only a safe subset of env vars by default; the server needs SEC_USER_AGENT
     server = StdioServerParameters(command=sys.executable, args=["-m", "mcp_server.server"],
                                    env=dict(os.environ), cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     async with Client(server) as mcp:
-        on_progress("planning")
+        await on_progress("planning")
         state = {}
         async for mode, chunk in graph.astream({"question": question}, {"configurable": {"mcp": mcp}},
                                                stream_mode=['updates', 'values']):
             if mode == "values":
                 state = chunk
             elif "planner" in chunk:
-                on_progress(f"researching {len(chunk['planner']['subtasks'])} sub-tasks")
+                await on_progress(f"researching {len(chunk['planner']['subtasks'])} sub-tasks")
             elif "synthesizer" in chunk:
-                on_progress(f"verifying {len(chunk['synthesizer']['claims'])} claims")
+                await on_progress(f"verifying {len(chunk['synthesizer']['claims'])} claims")
         return state
 
 
