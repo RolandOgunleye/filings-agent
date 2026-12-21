@@ -2,15 +2,18 @@
 import asyncio
 import os
 
-import psycopg
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 
 DSN = os.environ.get("DATABASE_URL", "postgresql://filings:filings@localhost:55432/filings")
 
 
+# connections are reused instead of opened per query; opened in init(), so importing needs no database
+pool = ConnectionPool(DSN, min_size=1, max_size=10, kwargs={"autocommit": True}, open=False)
+
+
 def query(sql: str, params=()):
-    # shortcut: a new connection per call, fine for a few jobs; switch to psycopg_pool under real load
-    with psycopg.connect(DSN, autocommit=True) as conn:
+    with pool.connection() as conn:
         cur = conn.execute(sql, params)
         return cur.fetchone() if cur.description else None
 
@@ -22,6 +25,7 @@ async def run(sql: str, params=()):
 
 
 async def init():
+    await asyncio.to_thread(pool.open, wait=True)  # wait: fail at startup, not on the first request
     await run("CREATE TABLE IF NOT EXISTS jobs (id text PRIMARY KEY, job jsonb NOT NULL)")
 
 
@@ -38,16 +42,6 @@ async def add_progress(job_id: str, msg: str):
     # appended inside Postgres, so concurrent writes never overwrite each other
     await run("UPDATE jobs SET job = jsonb_set(job, '{progress}', job->'progress' || %s) WHERE id = %s",
               (Jsonb([msg]), job_id))
-
-
-async def running_ids() -> list[str]:
-    rows = await asyncio.to_thread(all_rows, "SELECT id FROM jobs WHERE job->>'status' = 'running'")
-    return [r[0] for r in rows]
-
-
-def all_rows(sql: str):
-    with psycopg.connect(DSN, autocommit=True) as conn:
-        return conn.execute(sql).fetchall()
 
 
 async def get(job_id: str) -> dict | None:

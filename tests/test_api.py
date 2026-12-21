@@ -24,20 +24,28 @@ class FakeStore:
     async def get(self, job_id):
         return self.jobs.get(job_id)
 
-    async def running_ids(self):
-        return [i for i, j in self.jobs.items() if j["status"] == "running"]
-
 
 class FakeQueue:
-    """Records pushes like a Redis list: lpush adds to the left, rpush to the right (brpop's end)."""
+    """Named Redis lists; index 0 is the left end. The worker pops from the right."""
     def __init__(self):
-        self.items = []
+        self.lists = {}
+
+    def __getitem__(self, name):
+        return self.lists.setdefault(name, [])
+
+    @property
+    def items(self):
+        return self[worker.QUEUE]
 
     async def lpush(self, name, value):
-        self.items.insert(0, value)
+        self[name].insert(0, value)
 
-    async def rpush(self, name, value):
-        self.items.append(value)
+    async def lmove(self, src, dst, wherefrom, whereto):
+        if not self[src]:
+            return None
+        v = self[src].pop(0 if wherefrom == "LEFT" else -1)
+        self[dst].insert(0, v) if whereto == "LEFT" else self[dst].append(v)
+        return v
 
 
 @pytest.fixture
@@ -108,8 +116,11 @@ def test_crashing_agent_marks_job_failed(client, monkeypatch):
     assert "result" not in job
 
 
-def test_worker_requeues_jobs_left_running_by_a_crash(client):
-    worker.store.jobs = {"dead": {"status": "running"}, "ok": {"status": "done"}}
-    worker.queue.items = ["new"]
+def test_worker_requeues_only_its_own_unfinished_job(client):
+    q = worker.queue
+    q[worker.QUEUE].append("new")
+    q[worker.PROCESSING].append("dead")            # this worker died mid-run
+    q["jobs:processing:other"].append("busy")       # another live worker's job
     asyncio.run(worker.recover())
-    assert worker.queue.items == ["new", "dead"]  # right end = popped next
+    assert q.items == ["new", "dead"]  # right end = popped next
+    assert q[worker.PROCESSING] == [] and q["jobs:processing:other"] == ["busy"]
