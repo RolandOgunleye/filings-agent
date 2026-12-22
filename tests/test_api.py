@@ -124,3 +124,8 @@ def test_worker_requeues_only_its_own_unfinished_job(client):
     asyncio.run(worker.recover())
     assert q.items == ["new", "dead"]  # right end = popped next
     assert q[worker.PROCESSING] == [] and q["jobs:processing:other"] == ["busy"]
+
+
+def test_home_page_is_served(client):
+    r = client.get("/")
+    assert r.status_code == 200 and "<title>Filings Agent</title>" in r.text

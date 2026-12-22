@@ -3,7 +3,7 @@
     "id": "apple-growth",
     "question": "How much did Apple's revenue grow in fiscal 2024?",
     "company": ["AAPL", "Apple", "320193"],
-    "expect": [{"metric": "revenue", "fiscal_year": 2024}, {"metric": "revenue", "fiscal_year": 2023}]
+    "expect": [{"metric": "revenue", "fiscal_year": 2024, "growth": true}, {"metric": "revenue", "fiscal_year": 2023}]
   },
   {
     "id": "cnq-revenue-cad",
@@ -18,9 +18,58 @@
     "expect": [{"metric": "net_income", "fiscal_year": 2024}]
   },
   {
+    "id": "alphabet-by-name",
+    "question": "What was Alphabet's operating income in fiscal 2024?",
+    "company": ["GOOGL", "GOOG", "Alphabet", "1652044"],
+    "expect": [{"metric": "operating_income", "fiscal_year": 2024}]
+  },
+  {
+    "id": "intel-decline",
+    "question": "How did Intel's revenue change in fiscal 2024?",
+    "company": ["INTC", "Intel", "50863"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2024, "growth": true}, {"metric": "revenue", "fiscal_year": 2023}]
+  },
+  {
+    "id": "intel-loss",
+    "question": "What was Intel's net income in fiscal 2024?",
+    "company": ["INTC", "Intel", "50863"],
+    "expect": [{"metric": "net_income", "fiscal_year": 2024}]
+  },
+  {
+    "id": "apple-vs-microsoft",
+    "question": "Compare Apple's and Microsoft's revenue in fiscal 2024.",
+    "company": ["AAPL", "Apple", "320193"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2024},
+               {"metric": "revenue", "fiscal_year": 2024, "company": ["MSFT", "Microsoft", "789019"]}]
+  },
+  {
+    "id": "nvidia-cash-flow",
+    "question": "What was NVIDIA's operating cash flow in fiscal 2024?",
+    "company": ["NVDA", "NVIDIA", "1045810"],
+    "expect": [{"metric": "operating_cash_flow", "fiscal_year": 2024}]
+  },
+  {
+    "id": "amazon-assets",
+    "question": "What were Amazon's total assets at the end of fiscal 2024?",
+    "company": ["AMZN", "Amazon", "1018724"],
+    "expect": [{"metric": "total_assets", "fiscal_year": 2024}]
+  },
+  {
     "id": "no-such-year",
     "question": "What was Apple's revenue in fiscal 2050?",
     "company": ["AAPL", "Apple", "320193"],
+    "expect": []
+  },
+  {
+    "id": "no-company-named",
+    "question": "What was the revenue last year?",
+    "company": [""],
+    "expect": []
+  },
+  {
+    "id": "private-company",
+    "question": "What was SpaceX's revenue in fiscal 2024?",
+    "company": [""],
     "expect": []
   }
 ]

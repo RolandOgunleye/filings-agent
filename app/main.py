@@ -1,8 +1,10 @@
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from fastapi.sse import EventSourceResponse
 
 from app import store
@@ -16,6 +18,11 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/", include_in_schema=False)
+async def page():
+    return FileResponse(Path(__file__).parent / "static" / "index.html")  # the whole UI: one file, no build step
 
 
 @app.post("/research", status_code=202)

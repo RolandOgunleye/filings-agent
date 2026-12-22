@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Filings Agent</title>
+<style>
+  :root { --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e; --muted: #59636e; --line: #d1d9e0; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 52rem; margin: 2rem auto; padding: 0 1rem; color: #1f2328; }
+  h1 { font-size: 1.5rem; margin-bottom: .25rem; }
+  p.sub { color: var(--muted); margin-top: 0; }
+  form { display: flex; gap: .5rem; margin: 1.5rem 0; }
+  input { flex: 1; font: inherit; padding: .6rem .8rem; border: 1px solid var(--line); border-radius: 6px; }
+  button { font: inherit; padding: .6rem 1.1rem; border: 0; border-radius: 6px; background: #1f2328; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: wait; }
+  #progress { color: var(--muted); font-size: .9rem; padding-left: 1.2rem; }
+  .claim { border: 1px solid var(--line); border-radius: 8px; padding: .8rem 1rem; margin: .6rem 0; }
+  .claim .text { font-weight: 500; }
+  .badge { display: inline-block; font-size: .75rem; font-weight: 600; text-transform: uppercase; padding: .1rem .5rem;
+           border-radius: 99px; margin-right: .5rem; color: #fff; background: var(--muted); }
+  .verified { background: var(--ok); } .partial, .unverified { background: var(--warn); }
+  .mismatch, .unsupported { background: var(--bad); }
+  .why { color: var(--muted); font-size: .9rem; margin-top: .3rem; }
+  .sources a { font-size: .85rem; margin-right: .8rem; }
+  #notes li { color: var(--muted); font-size: .9rem; }
+  .error { color: var(--bad); }
+</style>
+</head>
+<body>
+<h1>Filings Agent</h1>
+<p class="sub">Ask about US-listed companies' annual filings. Every number is checked against SEC data.</p>
+
+<form id="ask">
+  <label for="q" hidden>Question</label>
+  <input id="q" required placeholder="How much did Apple's revenue grow in fiscal 2024?">
+  <button id="go">Ask</button>
+</form>
+
+<ol id="progress" aria-live="polite"></ol>
+<section id="answer"></section>
+<section id="notesbox" hidden><h2>Notes</h2><ul id="notes"></ul></section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text) e.textContent = text; if (cls) e.className = cls; return e; };
+
+$("ask").onsubmit = async (ev) => {
+  ev.preventDefault();
+  $("go").disabled = true;
+  for (const id of ["progress", "answer", "notes"]) $(id).replaceChildren();
+  $("notesbox").hidden = true;
+  try {
+    const r = await fetch("/research?question=" + encodeURIComponent($("q").value), { method: "POST" });
+    if (!r.ok) throw new Error("request failed: " + r.status);
+    const { job_id } = await r.json();
+    const events = new EventSource(`/jobs/${job_id}/events`);
+    events.onmessage = async (m) => {
+      const msg = JSON.parse(m.data);
+      if (msg !== "done" && msg !== "failed") return $("progress").append(el("li", msg));
+      events.close();
+      show(await (await fetch(`/jobs/${job_id}`)).json());
+      $("go").disabled = false;
+    };
+    events.onerror = () => { events.close(); $("answer").append(el("p", "Lost the connection to the server.", "error")); $("go").disabled = false; };
+  } catch (e) {
+    $("answer").append(el("p", e.message, "error"));
+    $("go").disabled = false;
+  }
+};
+
+function show(job) {
+  if (job.status === "failed") return $("answer").append(el("p", "The run failed: " + job.error, "error"));
+  const { claims = [], evidence = [], errors = [], note } = job.result;
+  const urls = Object.fromEntries(evidence.map((e) => [e.source_id, e.url]));
+  if (!claims.length) $("answer").append(el("p", note || "No verified answer found."));
+  for (const c of claims) {
+    const box = el("div", null, "claim");
+    const head = el("div");
+    head.append(el("span", c.status, "badge " + c.status), el("span", c.text, "text"));
+    box.append(head);
+    if (c.reason) box.append(el("div", c.reason, "why"));
+    const src = el("div", null, "sources");
+    for (const u of new Set(c.source_ids.map((s) => urls[s]).filter(Boolean))) {
+      const a = el("a", "source filing"); a.href = u; a.target = "_blank"; a.rel = "noopener"; src.append(a);
+    }
+    box.append(src);
+    $("answer").append(box);
+  }
+  if (errors.length) { $("notesbox").hidden = false; for (const e of errors) $("notes").append(el("li", e)); }
+}
+</script>
+</body>
+</html>

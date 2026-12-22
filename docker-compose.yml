@@ -15,5 +15,27 @@ services:
     ports:
       - "6379:6379"
 
+  # the app itself: docker compose --profile app up --build  (plain "up" starts only the databases, for local dev)
+  api: &app
+    build: .
+    profiles: [app]
+    env_file: .env
+    environment: &env
+      DATABASE_URL: postgresql://filings:${POSTGRES_PASSWORD:-filings}@postgres:5432/filings
+      REDIS_URL: redis://redis:6379
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}  # Ollama runs on the host, next to the GPU
+    extra_hosts: ["host.docker.internal:host-gateway"]  # makes that name work on Linux too
+    ports:
+      - "8000:8000"
+    depends_on: [postgres, redis]
+
+  worker:
+    <<: *app
+    command: python -m app.worker
+    ports: []
+    environment:
+      <<: *env
+      WORKER_ID: worker-1  # fixed, so a recreated container still finds its own unfinished job
+
 volumes:
   pgdata:

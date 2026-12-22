@@ -121,9 +121,17 @@ uvicorn app.main:app      # accepts questions, queues job ids in Redis
 python -m app.worker      # pops job ids and runs the agent
 ```
 
-The API only queues jobs, so nothing runs without a worker. A job left `running` by a worker that died is queued again when a worker starts.
+The API only queues jobs, so nothing runs without a worker. Several workers can run at once: each claims a job by moving it into its own processing list (`BLMOVE`), and a restarted worker re-queues only the job it was running when it died. Give each worker a fixed `WORKER_ID` (the default is the hostname).
 
-`POST /research?question=...` returns a `job_id`. `GET /jobs/{id}` returns the job, and `GET /jobs/{id}/events` streams its progress over SSE. Try it at http://localhost:8000/docs.
+Open http://localhost:8000 to ask a question in the browser: it shows live progress, then each claim with its status, why it was verified, and links to the source filings.
+
+`POST /research?question=...` returns a `job_id`. `GET /jobs/{id}` returns the job, and `GET /jobs/{id}/events` streams its progress over SSE. API docs: http://localhost:8000/docs.
+
+To run everything in Docker instead (API, worker, Postgres, Redis; Ollama stays on the host for the GPU):
+
+```bash
+docker compose --profile app up -d --build
+```
 
 ## Tests
 
@@ -133,11 +141,12 @@ pytest
 
 ### Evals
 
-`evals/golden.json` holds questions with known answers. A case passes when every expected fact comes back as a verified claim about the right company; the no-answer case passes only if nothing is verified.
+`evals/golden.json` holds questions with known answers. A case passes when every expected fact comes back as a verified claim about the right company; no-answer cases pass only if nothing is verified. An expected fact can name its own company (comparisons) or require `"growth": true` (the percentage itself must be verified). `"company": [""]` matches any company.
 
 ```bash
 python -m evals.run                 # all cases, real LLM calls
 python -m evals.run apple-growth    # one case
+EVAL_RUNS=3 python -m evals.run     # each case 3 times; flags cases that pass only sometimes
 ```
 
 CI runs `pytest` on every push and the evals weekly or on demand (Actions → evals → Run workflow), with Gemini. Add `GEMINI_API_KEY` and `SEC_USER_AGENT` as repository secrets.
@@ -153,6 +162,7 @@ mcp_server/xbrl.py          XBRL fact lookup and claim checking
 app/main.py                 FastAPI job API and SSE progress
 app/store.py                job records in Postgres
 app/worker.py               Redis queue worker that runs the agent
+app/static/index.html       web page: ask, watch progress, read the checked claims
 evals/                      golden set, scorer, runner
 tests/                      pytest suite
 ```
@@ -166,4 +176,7 @@ tests/                      pytest suite
 - [x] Postgres job store, Docker Compose
 - [x] Redis job queue with a separate worker process
 - [x] Golden-set evals in CI
-- [ ] Web UI
+- [x] Web UI
+- [x] Several workers safely (per-worker processing lists), Postgres connection pool
+- [x] Docker image for the API and worker
+- [ ] Hosted deployment

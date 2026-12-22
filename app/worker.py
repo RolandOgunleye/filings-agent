@@ -49,7 +49,10 @@ async def main():
     await store.init()
     await recover()
     while True:
-        job_id = await queue.blmove(QUEUE, PROCESSING, 0, "RIGHT", "LEFT")  # atomic pop + claim; sleeps until a job arrives
+        # atomic pop + claim. Waits at most 2s: redis-py 8 times out reads after 5s, so never block forever
+        job_id = await queue.blmove(QUEUE, PROCESSING, 2, "RIGHT", "LEFT")
+        if job_id is None:
+            continue
         await work(job_id)
         await queue.lrem(PROCESSING, 1, job_id)  # finished (done or failed): release the claim
 

@@ -37,3 +37,14 @@ def test_golden_set_is_well_formed():
     cases = json.loads(Path("evals/golden.json").read_text())
     assert len({c["id"] for c in cases}) == len(cases)
     assert all(c["question"] and c["company"] and isinstance(c["expect"], list) for c in cases)
+
+
+def test_comparison_and_growth_expectations():
+    case = {"id": "c", "company": ["AAPL", "Apple", "320193"],
+            "expect": [{"metric": "revenue", "fiscal_year": 2024, "growth": True},
+                       {"metric": "revenue", "fiscal_year": 2024, "company": ["MSFT", "789019"]}]}
+    growth = claim(2024).model_copy(update={"text": "revenue changed +2.0%"})
+    assert score(case, {"claims": [growth, claim(2024, company="789019")]}) == (True, [])
+    ok, why = score(case, {"claims": [claim(2024), claim(2024, company="789019")]})
+    assert not ok and why == ["missing verified growth revenue FY2024"]
+    assert score(case, {"claims": [growth]})[1] == ["missing verified revenue FY2024 for MSFT"]

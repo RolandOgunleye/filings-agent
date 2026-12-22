@@ -1,0 +1,9 @@
+.venv
+.git
+.env
+**/__pycache__
+*.egg-info
+*.sqlite
+.vibe-wise
+.claude
+.agents
