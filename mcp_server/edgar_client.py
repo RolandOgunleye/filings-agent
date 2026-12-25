@@ -9,6 +9,7 @@ import time
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 import httpx
+import redis.asyncio as redis
 
 RATE = 8.0          # SEC limit is 10 req/s; stay under it
 MAX_ATTEMPTS = 4
@@ -16,7 +17,7 @@ RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
 class TokenBucket:
-    # shortcut: shared only within one process; move to a Redis bucket once several workers run
+    """Limits one process. RedisBucket below limits several."""
     def __init__(self, rate: float, capacity: float = 1.0):
         self.rate, self.capacity = rate, capacity
         self.tokens, self.updated = capacity, time.monotonic()
@@ -32,6 +33,21 @@ class TokenBucket:
                     self.tokens -= 1
                     return
                 await asyncio.sleep((1 - self.tokens) / self.rate)
+
+
+class RedisBucket:
+    """The same limit shared by every process using this Redis: each caller atomically books the next free slot."""
+    BOOK = """local t = redis.call('TIME')
+local now = t[1] + t[2] / 1e6
+local slot = math.max(now, tonumber(redis.call('GET', KEYS[1]) or 0))
+redis.call('SET', KEYS[1], string.format('%.6f', slot + ARGV[1]), 'EX', 60)
+return tostring(slot - now)"""
+
+    def __init__(self, url: str, rate: float, key: str = "sec:next_slot"):
+        self.redis, self.rate, self.key = redis.from_url(url), rate, key
+
+    async def acquire(self) -> None:
+        await asyncio.sleep(float(await self.redis.eval(self.BOOK, 1, self.key, 1 / self.rate)))
 
 
 def ttl_for(url: str) -> float | None:
@@ -56,14 +72,15 @@ class EdgarError(Exception):
 
 
 class EdgarClient:
-    def __init__(self, cache_path: str = "edgar_cache.sqlite", user_agent: str | None = None):
+    def __init__(self, cache_path: str | None = None, user_agent: str | None = None):
         ua = user_agent or os.environ.get("SEC_USER_AGENT")
         if not ua or not re.fullmatch(r"\S.*\s\S+@\S+", ua.strip()):  # app name + contact email
             raise EdgarError("Set SEC_USER_AGENT to 'Name contact@email' (SEC requires it)")
         self.http = httpx.AsyncClient(headers={"User-Agent": ua}, timeout=30, follow_redirects=True)
-        self.bucket = TokenBucket(RATE)
+        url = os.environ.get("REDIS_URL")
+        self.bucket = RedisBucket(url, RATE) if url else TokenBucket(RATE)
         # shortcut: local sqlite cache; move to Postgres when the jobs DB exists
-        self.db = sqlite3.connect(cache_path)
+        self.db = sqlite3.connect(cache_path or os.environ.get("EDGAR_CACHE", "edgar_cache.sqlite"))
         self.db.execute("CREATE TABLE IF NOT EXISTS cache (k TEXT PRIMARY KEY, body BLOB, expires REAL)")
 
     async def get(self, url: str) -> bytes:

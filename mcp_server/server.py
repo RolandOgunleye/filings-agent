@@ -39,7 +39,8 @@ async def resolve(client: EdgarClient, company: str) -> dict:
     """{'company': {...}} for a ticker or CIK; a name gets not_found with candidates so the agent picks."""
     q = company.strip()
     hits = match(await companies(client), q)
-    if len(hits) == 1 and (q.isdigit() or hits[0]["ticker"].upper() == q.upper()):
+    # dual-class companies have several tickers for one CIK (GOOGL, GOOG): still one company
+    if len({h["cik"] for h in hits}) == 1 and (q.isdigit() or hits[0]["ticker"].upper() == q.upper()):
         return {"company": hits[0]}
     return {"status": "not_found", "candidates": hits,
             "reason": f"{company!r} is not an exact ticker or CIK; pick a candidate and pass its cik"}

@@ -9,7 +9,7 @@ DSN = os.environ.get("DATABASE_URL", "postgresql://filings:filings@localhost:554
 
 
 # connections are reused instead of opened per query; opened in init(), so importing needs no database
-pool = ConnectionPool(DSN, min_size=1, max_size=10, kwargs={"autocommit": True}, open=False)
+pool = ConnectionPool(DSN, min_size=1, max_size=10, timeout=5, kwargs={"autocommit": True}, open=False)
 
 
 def query(sql: str, params=()):
@@ -42,6 +42,31 @@ async def add_progress(job_id: str, msg: str):
     # appended inside Postgres, so concurrent writes never overwrite each other
     await run("UPDATE jobs SET job = jsonb_set(job, '{progress}', job->'progress' || %s) WHERE id = %s",
               (Jsonb([msg]), job_id))
+
+
+async def add_feedback(job_id: str, target: str, helpful: bool):
+    # keyed by target, so repeat clicks replace the vote instead of growing the row
+    await run("UPDATE jobs SET job = jsonb_set(job, '{feedback}', coalesce(job->'feedback', '{}') || %s) WHERE id = %s",
+              (Jsonb({target: helpful}), job_id))
+
+
+async def stats() -> dict:
+    row = await run("""
+        SELECT jsonb_build_object(
+            'jobs', count(*),
+            'done', count(*) FILTER (WHERE job->>'status' = 'done'),
+            'failed', count(*) FILTER (WHERE job->>'status' = 'failed'),
+            'p50_ms', percentile_cont(0.5) WITHIN GROUP (ORDER BY (job->>'latency_ms')::int),
+            'p95_ms', percentile_cont(0.95) WITHIN GROUP (ORDER BY (job->>'latency_ms')::int),
+            'tokens', coalesce(sum((job->'tokens'->>'input')::bigint + (job->'tokens'->>'output')::bigint), 0),
+            'reports_helpful', count(*) FILTER (WHERE job->'feedback'->>'report' = 'true'),
+            'reports_not_helpful', count(*) FILTER (WHERE job->'feedback'->>'report' = 'false'))
+        FROM jobs""")
+    return row[0]
+
+
+async def ping():
+    await run("SELECT 1")
 
 
 async def get(job_id: str) -> dict | None:

@@ -3,14 +3,16 @@
 Start it next to the API with: python -m app.worker
 """
 import asyncio
+import json
 import os
 import socket
+import time
 from functools import partial
 
 import redis.asyncio as redis
 from fastapi.encoders import jsonable_encoder
 
-from agents.graph import run
+from agents.graph import run, usage
 from app import store
 
 QUEUE = "jobs"  # a Redis list: the API pushes ids on the left, the worker pops from the right (first in, first out)
@@ -18,24 +20,44 @@ QUEUE = "jobs"  # a Redis list: the API pushes ids on the left, the worker pops 
 # shortcut: the id defaults to the hostname; give each replica a fixed WORKER_ID if containers get recreated with new names
 WORKER_ID = os.environ.get("WORKER_ID", socket.gethostname())
 PROCESSING = f"jobs:processing:{WORKER_ID}"
-queue = redis.from_url(os.environ.get("REDIS_URL", "redis://localhost:6379"), decode_responses=True)  # ids as str, not bytes
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
+queue = redis.from_url(REDIS_URL, decode_responses=True)  # ids as str, not bytes
+MAX_ATTEMPTS = 2  # a job that kills the worker must not come back forever
+JOB_TIMEOUT = float(os.environ.get("JOB_TIMEOUT", "900"))  # seconds
+
+
+def log(**fields):
+    print(json.dumps(fields), flush=True)  # one JSON line per event
 
 
 def root_error(e: BaseException) -> str:
     # LangGraph runs nodes in a TaskGroup, which wraps the real error (e.g. Gemini 429) in an ExceptionGroup
     while isinstance(e, BaseExceptionGroup) and len(e.exceptions) == 1:
         e = e.exceptions[0]
-    return str(e)
+    return str(e) or type(e).__name__  # e.g. TimeoutError has no message
 
 
 async def work(job_id: str):
-    await store.update(job_id, status="running")
+    job = await store.get(job_id)
+    if job is None:  # the row was deleted while its id was queued
+        return
+    attempts = job.get("attempts", 0) + 1
+    if attempts > MAX_ATTEMPTS:
+        await store.update(job_id, status="failed", error=f"gave up after {MAX_ATTEMPTS} attempts")
+        return log(event="job", job_id=job_id, status="failed", attempts=MAX_ATTEMPTS)
+    await store.update(job_id, status="running", attempts=attempts)
+    tokens = {"input": 0, "output": 0}
+    usage.set(tokens)
+    start = time.monotonic()
     try:
-        job = await store.get(job_id)
-        result = await run(job["question"], on_progress=partial(store.add_progress, job_id))
-        await store.update(job_id, status="done", result=jsonable_encoder(result))  # claims are pydantic, not JSON
+        result = await asyncio.wait_for(run(job["question"], on_progress=partial(store.add_progress, job_id)), JOB_TIMEOUT)
+        end = {"status": "done", "result": jsonable_encoder(result)}  # claims are pydantic, not JSON
     except Exception as e:  # noqa: BLE001 — any crash must end as a failed job, not a stuck "running" one
-        await store.update(job_id, status="failed", error=root_error(e))
+        end = {"status": "failed", "error": root_error(e)}
+    ms = round((time.monotonic() - start) * 1000)
+    await store.update(job_id, **end, latency_ms=ms, tokens=tokens)
+    log(event="job", job_id=job_id, status=end["status"], attempts=attempts, latency_ms=ms, tokens=tokens,
+        error=end.get("error"), tool_errors=end.get("result", {}).get("errors", []))
 
 
 async def recover():
@@ -46,6 +68,7 @@ async def recover():
 
 
 async def main():
+    os.environ.setdefault("REDIS_URL", REDIS_URL)  # the MCP child process shares the SEC rate limit through it
     await store.init()
     await recover()
     while True:

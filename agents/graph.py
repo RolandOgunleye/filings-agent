@@ -9,6 +9,8 @@ import operator
 import os
 import re
 import sys
+import time
+from contextvars import ContextVar
 from typing import Annotated, Literal, TypedDict
 
 import httpx
@@ -21,7 +23,7 @@ from mcp import StdioServerParameters
 from mcp.client import Client
 from pydantic import BaseModel, Field
 
-from mcp_server.xbrl import METRICS
+from mcp_server.xbrl import METRICS, parse_amount
 
 # ollama (default): local, free, no rate limits. gemini: free tier, 20 requests/day on the writer model
 PROVIDER = os.environ.get("LLM_PROVIDER", "ollama")
@@ -29,6 +31,8 @@ OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 _DEFAULTS = {"ollama": ("qwen3:4b", "gemma3:4b"), "gemini": ("gemini-4-hydrogen", "gemini-3.5-flash-lite")}
 WRITER = os.environ.get("WRITER_MODEL", _DEFAULTS[PROVIDER][0])  # planner + synthesizer
 JUDGE = os.environ.get("JUDGE_MODEL", _DEFAULTS[PROVIDER][1])    # a different model grades the writer's claims
+FALLBACK = os.environ.get("LLM_FALLBACK")  # optional second provider; opt-in because it sends questions there
+FALLBACK_MODELS = _DEFAULTS[FALLBACK] if FALLBACK else None
 
 Metric = Literal[tuple(METRICS)]
 
@@ -69,17 +73,42 @@ class State(TypedDict, total=False):
     evidence: Annotated[list[dict], operator.add]
     errors: Annotated[list[str], operator.add]
     claims: list[Claim]
+    draft: list[Claim]  # the writer's own first-round claims with their check results, for the evals
     verify_rounds: int
     retry_subtasks: list[SubTask]
 
 
 _llm = None
+usage: ContextVar[dict | None] = ContextVar("usage", default=None)  # the caller sets {"input": 0, "output": 0} to count tokens
+_failures: list[float] = []  # when the main provider failed recently
+
+
+def count_tokens(tokens_in: int | None, tokens_out: int | None):
+    if (u := usage.get()) is not None:
+        u["input"] += tokens_in or 0
+        u["output"] += tokens_out or 0
 
 
 @traceable(run_type="llm")  # no-op unless LANGSMITH_TRACING=true
 async def ask(model: str, schema, prompt: str):
-    if PROVIDER == "ollama":
-        return await ask_ollama(model, schema, prompt)
+    if not FALLBACK:
+        return await ask_provider(PROVIDER, model, schema, prompt)
+    # circuit breaker: after 5 failures in 60s skip the main provider until they age out
+    _failures[:] = [t for t in _failures if time.monotonic() - t < 60]
+    if len(_failures) < 5:
+        try:
+            return await ask_provider(PROVIDER, model, schema, prompt)
+        except Exception as e:  # noqa: BLE001 — any provider failure means: try the other one
+            _failures.append(time.monotonic())
+            print(f"{PROVIDER} failed, using {FALLBACK}: {e!r}", file=sys.stderr)
+    return await ask_provider(FALLBACK, FALLBACK_MODELS[0 if model == WRITER else 1], schema, prompt)
+
+
+async def ask_provider(provider: str, model: str, schema, prompt: str):
+    return await (ask_ollama if provider == "ollama" else ask_gemini)(model, schema, prompt)
+
+
+async def ask_gemini(model: str, schema, prompt: str):
     global _llm
     # reads GEMINI_API_KEY; created on first use so tests need no key. Free tier often returns 429/503: back off and retry
     _llm = _llm or genai.Client(http_options=types.HttpOptions(timeout=120_000, retry_options=types.HttpRetryOptions(
@@ -87,6 +116,8 @@ async def ask(model: str, schema, prompt: str):
     r = await _llm.aio.models.generate_content(
         model=model, contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json", response_schema=schema))
+    if m := r.usage_metadata:
+        count_tokens(m.prompt_token_count, (m.total_token_count or 0) - (m.prompt_token_count or 0))  # output includes thinking
     if not isinstance(r.parsed, schema):
         raise RuntimeError(f"{model} returned no valid {schema.__name__}: {(r.text or '')[:200]}")
     return r.parsed
@@ -100,6 +131,7 @@ async def ask_ollama(model: str, schema, prompt: str):
             "model": model, "messages": [{"role": "user", "content": prompt}], "stream": False,
             "format": schema.model_json_schema(), "think": False, "options": {"temperature": 0, "num_ctx": 16384}})
     r.raise_for_status()
+    count_tokens(r.json().get("prompt_eval_count"), r.json().get("eval_count"))
     try:
         return schema.model_validate_json(r.json()["message"]["content"])
     except ValueError as e:
@@ -224,7 +256,8 @@ def fact_claims(evidence: list[dict], claims: list[Claim]) -> list[Claim]:
             out.append(Claim(text=e["text"], source_ids=[e["source_id"]], company=cik, fiscal_year=y, metric=m))
         p = facts.get((m, y - 1, cik))
         if p and (m, y, True) not in said:
-            cur, prior = (x["fact"]["restated_value"] if x["fact"]["restated_value"] is not None else x["fact"]["value"] for x in (e, p))
+            cur, prior = e["fact"]["value"], e["fact"].get("prior_value")
+            prior = p["fact"]["value"] if prior is None else prior
             if prior:
                 out.append(Claim(text=f"{m} changed {(cur - prior) / abs(prior) * 100:+.1f}% from FY{y - 1} to FY{y}",
                                  source_ids=[p["source_id"], e["source_id"]], company=cik, fiscal_year=y, metric=m))
@@ -247,14 +280,38 @@ def growth_check(claim: str, current: float, prior: float) -> tuple[str, str]:
     return ("verified" if ok else "mismatch"), f"computed {actual:+.2f}% from XBRL, claim says {stated:+g}%"
 
 
+CHANGE = re.compile(r"\b(?:grew|rose|fell|(?:increas|decreas|declin|dropp)ed)\s+(?:by\s+)?(?:about\s+|approximately\s+)?(?=[$\d]|[CU]S?\$)"
+                    r"|\b(?:increase|decrease|decline|drop)\s+of\s+", re.I)
+
+
+def states_change(text: str) -> bool:
+    """"Revenue fell $41.8 billion" states a change; "fell to $58.5 billion" states the level."""
+    m = CHANGE.search(text)
+    return bool(m) and not PCT.search(text) and parse_amount(text[:m.start()]) is None
+
+
+def change_check(claim: str, current: float, prior: float) -> tuple[str, str]:
+    """Compare a stated change in money with the two years' difference, at the claim's precision."""
+    a = parse_amount(claim)
+    if a is None:
+        return "unverified", "no number found in claim"
+    stated = abs(a.value) * (-1 if DOWN.search(claim) else 1)
+    ok = abs(current - prior - stated) <= a.tolerance
+    return ("verified" if ok else "mismatch"), f"computed a change of {current - prior:+,.0f} from XBRL, claim says {stated:+,.0f}"
+
+
 def facts_for(evidence: list[dict], c: Claim) -> dict[int, float]:
-    """fiscal_year -> value of the claim's metric among the facts it cites."""
-    out = {}
+    """fiscal_year -> value of the claim's metric among the facts it cites. The prior year comes from the
+    claim year's own filing when it is there: mixing years restated in different filings gives a wrong growth rate."""
+    out, printed = {}, None
     for e in evidence:
         f = e.get("fact")
         if f and e["source_id"] in c.source_ids and f["metric"] == c.metric:
-            # shortcut: a later restatement stands in for the comparative in the next 10-K; pass accn to get_fact if they ever differ
-            out[f["fiscal_year"]] = f["restated_value"] if f["restated_value"] is not None else f["value"]
+            out[f["fiscal_year"]] = f["value"]
+            if f["fiscal_year"] == c.fiscal_year and f.get("prior_value") is not None:
+                printed = f["prior_value"]
+    if printed is not None:
+        out[c.fiscal_year - 1] = printed
     return out
 
 
@@ -271,10 +328,11 @@ class Judgement(BaseModel):
 async def check(c: Claim, by_id: dict, evidence: list[dict], config) -> Claim:
     c = c.model_copy()
     try:
-        if c.metric and PCT.search(c.text):
+        if c.metric and (PCT.search(c.text) or states_change(c.text)):
             vals = facts_for(evidence, c)
             if c.fiscal_year in vals and c.fiscal_year - 1 in vals:
-                c.status, c.reason = growth_check(c.text, vals[c.fiscal_year], vals[c.fiscal_year - 1])
+                compare = growth_check if PCT.search(c.text) else change_check
+                c.status, c.reason = compare(c.text, vals[c.fiscal_year], vals[c.fiscal_year - 1])
             else:
                 c.status, c.reason = "unverified", "growth needs both years' XBRL facts cited"
         elif c.metric:
@@ -314,11 +372,16 @@ async def verifier(state: State, config):
     by_id = {e["source_id"]: e for e in state["evidence"]}
     claims = list(await asyncio.gather(*(check(c, by_id, state["evidence"], config) for c in state["claims"])))
     rounds = state.get("verify_rounds", 0) + 1
+    if rounds == 1:
+        ours = {c.text for c in fact_claims(state["evidence"], [])}  # built in code, so not the writer's
+        draft = [c for c in claims if c.text not in ours]
+    else:
+        draft = state.get("draft", [])
     if rounds < MAX_ROUNDS and (retry := retry_tasks(claims, state["evidence"])):
-        return {"claims": claims, "verify_rounds": rounds, "retry_subtasks": retry}
+        return {"claims": claims, "draft": draft, "verify_rounds": rounds, "retry_subtasks": retry}
     kept = [c for c in claims if c.status != "unsupported"]  # last round: drop what still has no support
     removed = [f"removed unsupported claim: {c.text}" for c in claims if c.status == "unsupported"]
-    return {"claims": kept, "verify_rounds": rounds, "retry_subtasks": [], "errors": removed}
+    return {"claims": kept, "draft": draft, "verify_rounds": rounds, "retry_subtasks": [], "errors": removed}
 
 
 def after_planner(state: State):

@@ -21,6 +21,12 @@ class FakeStore:
     async def add_progress(self, job_id, msg):
         self.jobs[job_id]["progress"].append(msg)
 
+    async def add_feedback(self, job_id, target, helpful):
+        self.jobs[job_id].setdefault("feedback", {})[target] = helpful
+
+    async def ping(self):
+        pass
+
     async def get(self, job_id):
         return self.jobs.get(job_id)
 
@@ -29,6 +35,17 @@ class FakeQueue:
     """Named Redis lists; index 0 is the left end. The worker pops from the right."""
     def __init__(self):
         self.lists = {}
+        self.counts = {}
+
+    async def set(self, key, value, ex, nx):
+        self.counts.setdefault(key, value)
+
+    async def incr(self, key):
+        self.counts[key] += 1
+        return self.counts[key]
+
+    async def ping(self):
+        pass
 
     def __getitem__(self, name):
         return self.lists.setdefault(name, [])
@@ -126,6 +143,67 @@ def test_worker_requeues_only_its_own_unfinished_job(client):
     assert q[worker.PROCESSING] == [] and q["jobs:processing:other"] == ["busy"]
 
 
-def test_home_page_is_served(client):
-    r = client.get("/")
-    assert r.status_code == 200 and "<title>Filings Agent</title>" in r.text
+def test_every_page_address_serves_the_react_app(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(api, "STATIC", tmp_path)
+    assert "npm run build" in client.get("/").json()["detail"]
+    (tmp_path / "index.html").write_text("<title>Filings Agent</title>")
+    for path in ("/", "/report/abc", "/history", "/how-it-works"):
+        assert "<title>Filings Agent</title>" in client.get(path).text
+    assert client.get("/nope").status_code == 404
+
+
+def test_bad_questions_are_400_and_not_queued(client):
+    for q in ("", "   ", "x" * (api.MAX_QUESTION + 1)):
+        assert client.post("/research", params={"question": q}).status_code == 400
+    assert client.post("/research").status_code == 400
+    assert api.queue.items == []
+
+
+def test_daily_quota_is_429(client, monkeypatch):
+    monkeypatch.setattr(api, "PER_CLIENT", 1)
+    assert client.post("/research", params={"question": "a"}).status_code == 202
+    assert client.post("/research", params={"question": "b"}).status_code == 429
+    monkeypatch.setattr(api, "PER_CLIENT", 99)
+    monkeypatch.setattr(api, "TOTAL", 1)
+    assert client.post("/research", params={"question": "c"}).status_code == 429
+    assert len(api.queue.items) == 1
+
+
+def test_health_and_a_clean_503_when_redis_is_down(client, monkeypatch):
+    assert client.get("/healthz").status_code == client.get("/readyz").status_code == 200
+
+    async def down(*a, **k):
+        raise api.RedisError("connection refused at 10.0.0.5")
+    monkeypatch.setattr(api.queue, "ping", down)
+    r = client.get("/readyz")
+    assert r.status_code == 503 and "10.0.0.5" not in r.text
+    assert client.get("/healthz").status_code == 200  # the process itself is fine
+
+
+def test_feedback_on_a_claim_and_on_the_report(client, monkeypatch):
+    fake_agent(monkeypatch, result={"claims": [{"text": "x"}], "errors": []})
+    job_id = post_and_work(client)
+    url = f"/jobs/{job_id}/feedback"
+    assert client.post(url, json={"claim": 0, "helpful": False}).status_code == 204
+    assert client.post(url, json={"helpful": True}).status_code == 204
+    assert client.post(url, json={"claim": 1, "helpful": False}).status_code == 404
+    assert client.post("/jobs/nope/feedback", json={"helpful": True}).status_code == 404
+    assert client.get(f"/jobs/{job_id}").json()["feedback"] == {"0": False, "report": True}
+
+
+def test_job_that_keeps_killing_the_worker_is_given_up(client, monkeypatch):
+    fake_agent(monkeypatch)
+    job_id = client.post("/research", params={"question": "a"}).json()["job_id"]
+    worker.store.jobs[job_id]["attempts"] = worker.MAX_ATTEMPTS  # it died this many times without finishing
+    asyncio.run(worker.work(job_id))
+    job = client.get(f"/jobs/{job_id}").json()
+    assert job["status"] == "failed" and "gave up" in job["error"]
+
+
+def test_stuck_job_times_out(client, monkeypatch):
+    async def hang(question, on_progress):
+        await asyncio.sleep(60)
+    monkeypatch.setattr(worker, "run", hang)
+    monkeypatch.setattr(worker, "JOB_TIMEOUT", 0.05)
+    job = submit(client)
+    assert job["status"] == "failed" and job["error"] == "TimeoutError" and job["latency_ms"] < 5000

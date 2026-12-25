@@ -12,7 +12,8 @@ ANNUAL_DAYS = (350, 380)  # covers 52/53-week years (364/371 days), excludes qua
 # Tried in order; the first concept with a fact for the period wins (companies switch concepts over time)
 METRICS = {
     "revenue": {
-        "us-gaap": ["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet",
+        # Revenues first: it is the total. Contract revenue leaves out e.g. Walmart's membership fees, Pfizer's alliances
+        "us-gaap": ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet",
                     "RevenueFromContractWithCustomerIncludingAssessedTax"],
         "ifrs-full": ["Revenue", "RevenueFromContractsWithCustomers"],
     },
@@ -55,6 +56,7 @@ class Fact:
     filed: str
     restated_value: float | None = None  # a later filing reports a different value for the same period
     restated_accn: str | None = None
+    prior_value: float | None = None  # last year's value as printed in this same filing
 
 
 @dataclass
@@ -101,6 +103,9 @@ def find_fact(facts: dict, metric: str, end: str, accn: str | None = None) -> Fa
                             chosen["accn"], chosen.get("form", ""), chosen["filed"])
                 if latest["val"] != chosen["val"]:
                     fact.restated_value, fact.restated_accn = latest["val"], latest["accn"]
+                year_ago = [f for f in rows if f["accn"] == chosen["accn"] and _period_ok(f, f["end"], instant)
+                            and 350 <= (date.fromisoformat(end) - date.fromisoformat(f["end"])).days <= 380]
+                fact.prior_value = year_ago[0]["val"] if year_ago else None
                 return fact
     return None
 

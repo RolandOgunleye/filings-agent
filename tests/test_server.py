@@ -42,3 +42,9 @@ def test_rank_and_paging(monkeypatch):
     assert [p["id"] for p in rest["passages"]] == ["p2"] and rest["next_cursor"] is None
     none = asyncio.run(s.search_passages(FakeClient(), "AAPL", 2024, "bitcoin"))
     assert none["status"] == "not_found" and none["available_sections"] == ["Item 1A"]
+
+
+def test_cik_with_several_share_classes_is_one_company(monkeypatch):
+    monkeypatch.setitem(globals(), "ROWS", [{"cik": 1652044, "ticker": t, "name": "Alphabet Inc."} for t in ("GOOGL", "GOOG")])
+    assert asyncio.run(s.resolve(FakeClient(), "1652044"))["company"]["ticker"] == "GOOGL"
+    assert asyncio.run(s.resolve(FakeClient(), "GOOG"))["company"]["ticker"] == "GOOG"

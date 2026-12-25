@@ -2,7 +2,7 @@ import json
 from pathlib import Path
 
 from agents.graph import Claim
-from evals.score import score
+from evals.score import score, tally
 
 APPLE = {"id": "a", "company": ["AAPL", "Apple", "320193"],
          "expect": [{"metric": "revenue", "fiscal_year": 2024}, {"metric": "revenue", "fiscal_year": 2023}]}
@@ -48,3 +48,26 @@ def test_comparison_and_growth_expectations():
     ok, why = score(case, {"claims": [claim(2024), claim(2024, company="789019")]})
     assert not ok and why == ["missing verified growth revenue FY2024"]
     assert score(case, {"claims": [growth]})[1] == ["missing verified revenue FY2024 for MSFT"]
+
+
+def test_prose_case_needs_a_verified_text_claim_that_mentions_a_key_word():
+    case = {"id": "p", "company": ["Apple"], "expect": [{"mentions": ["supplier"], "fiscal_year": 2024}]}
+    prose = claim(2024, metric=None).model_copy(update={"text": "Apple depends on Suppliers in Asia"})
+    assert score(case, {"claims": [prose]}) == (True, [])
+    assert score(case, {"claims": [claim(2024, metric=None)]})[1] == ["missing verified prose FY2024"]
+    assert not score(case, {"claims": [prose.model_copy(update={"status": "partial"})]})[0]
+
+
+def test_tally_counts_failed_claims():
+    states = [{"draft": [claim(2024, status="mismatch"), claim(2024, metric=None)], "claims": [claim(2024)]}, {}]
+    assert tally(states, "draft") == {"claims": 2, "failed": 1, "numeric": 1, "numeric_failed": 1}
+    assert tally(states, "claims")["failed"] == 0
+
+
+def test_a_verified_claim_with_the_wrong_value_fails():
+    case = {"id": "w", "company": ["WMT"], "expect": [{"metric": "revenue", "fiscal_year": 2024, "value": 648125000000}]}
+    def says(text):
+        return {"claims": [claim(2024, company="WMT").model_copy(update={"text": text})]}
+    assert score(case, says("Revenue in fiscal 2024 was $648.1 billion"))[0]
+    assert score(case, says("WMT revenue FY2024 = 648,125,000,000 USD"))[0]
+    assert not score(case, says("Revenue was $642.6 billion"))[0]

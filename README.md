@@ -96,6 +96,10 @@ ollama pull qwen3:4b && ollama pull gemma3:4b
 | `LLM_PROVIDER` | no | `ollama` (default) or `gemini` |
 | `GEMINI_API_KEY` | with Gemini | Free key from Google AI Studio (20 requests/day on the writer model) |
 | `WRITER_MODEL`, `JUDGE_MODEL`, `OLLAMA_URL` | no | Override the models or the Ollama address |
+| `LLM_FALLBACK` | no | Second provider (`gemini` or `ollama`) used when the first fails. After 5 failures in a minute the first is skipped until they age out |
+| `DAILY_JOBS_PER_CLIENT`, `DAILY_JOBS` | no | Question limits per IP address and in total (20 and 200 a day) |
+| `JOB_TIMEOUT` | no | Seconds before a running job is failed (900) |
+| `EDGAR_CACHE` | no | Path of the SEC response cache (`edgar_cache.sqlite` in the current folder) |
 | `DATABASE_URL` | no | Defaults to the Compose Postgres, `postgresql://filings:filings@localhost:55432/filings` |
 | `REDIS_URL` | no | Defaults to the Compose Redis, `redis://localhost:6379` |
 | `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` | no | Turns on tracing |
@@ -113,6 +117,24 @@ The agent starts the MCP server itself as a child process. To run the server on 
 python -m mcp_server.server
 ```
 
+It is also installed as a command, so any MCP client can use it without the rest of the project:
+
+```bash
+pip install git+https://github.com/RolandOgunleye/filings-agent
+```
+
+```json
+{"mcpServers": {"sec-filings": {"command": "filings-mcp", "env": {"SEC_USER_AGENT": "AppName you@example.com"}}}}
+```
+
+Build the web app once (needs Node 22; the API serves the result):
+
+```bash
+cd web && npm ci && npm run build
+```
+
+For live reload while editing it, run `npm run dev` in `web/` next to the API.
+
 To run the API (needs Docker for Postgres and Redis), start the API and a worker in two terminals:
 
 ```bash
@@ -121,11 +143,19 @@ uvicorn app.main:app      # accepts questions, queues job ids in Redis
 python -m app.worker      # pops job ids and runs the agent
 ```
 
-The API only queues jobs, so nothing runs without a worker. Several workers can run at once: each claims a job by moving it into its own processing list (`BLMOVE`), and a restarted worker re-queues only the job it was running when it died. Give each worker a fixed `WORKER_ID` (the default is the hostname).
+The API only queues jobs, so nothing runs without a worker. Several workers can run at once: each claims a job by moving it into its own processing list (`BLMOVE`), and a restarted worker re-queues only the job it was running when it died. Give each worker a fixed `WORKER_ID` (the default is the hostname). Workers share one SEC rate limit through Redis, and a job that takes its worker down twice is marked failed.
 
-Open http://localhost:8000 to ask a question in the browser: it shows live progress, then each claim with its status, why it was verified, and links to the source filings.
+Open http://localhost:8000 to ask a question in the browser: it shows live progress, then each claim with its status, the reason, and links to the source filings. Open a source to read the exact passage behind a claim. Each question has its own link, so a refresh reopens the report. The History page lists your questions, which are kept only in your browser.
 
-`POST /research?question=...` returns a `job_id`. `GET /jobs/{id}` returns the job, and `GET /jobs/{id}/events` streams its progress over SSE. API docs: http://localhost:8000/docs.
+`POST /research?question=...` returns a `job_id`. `GET /jobs/{id}` returns the job, and `GET /jobs/{id}/events` streams its progress over SSE.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /jobs/{id}/feedback` | `{"claim": 0, "helpful": false}` flags one claim; leave `claim` out to rate the whole report |
+| `GET /stats` | Job counts, p50/p95 latency, tokens used, helpful votes |
+| `GET /healthz`, `GET /readyz` | The process is up; Postgres and Redis answer |
+
+An empty question, or one over 1,000 characters, gets a 400, and a caller over the daily limit gets a 429. If Postgres or Redis is down, the API answers 503 and recovers by itself. API docs: http://localhost:8000/docs.
 
 To run everything in Docker instead (API, worker, Postgres, Redis; Ollama stays on the host for the GPU):
 
@@ -133,15 +163,22 @@ To run everything in Docker instead (API, worker, Postgres, Redis; Ollama stays 
 docker compose --profile app up -d --build
 ```
 
+## Deploy
+
+`render.yaml` describes the API, worker, Postgres and Redis for [Render](https://render.com): **New → Blueprint**, pick the repo, then enter `GEMINI_API_KEY` and `SEC_USER_AGENT`. The worker needs a paid plan. There is no sign-in: anyone with the link can ask questions, up to the daily limits set in that file.
+
 ## Tests
 
 ```bash
 pytest
+cd web && npm test
 ```
+
+`tests/test_integration.py` uses the real Postgres and Redis from `docker compose up -d` and is skipped when they aren't running. CI always runs it.
 
 ### Evals
 
-`evals/golden.json` holds questions with known answers. A case passes when every expected fact comes back as a verified claim about the right company; no-answer cases pass only if nothing is verified. An expected fact can name its own company (comparisons) or require `"growth": true` (the percentage itself must be verified). `"company": [""]` matches any company.
+`evals/golden.json` holds questions with known answers. A case passes when every expected fact comes back as a verified claim about the right company; no-answer cases pass only if nothing is verified. An expected fact can name its own company (comparisons) require `"growth": true` (the percentage itself must be verified), or give the `"value"` the claim must state. A `"mentions"` case needs a verified text claim containing one of its words. `"company": [""]` matches any company.
 
 ```bash
 python -m evals.run                 # all cases, real LLM calls
@@ -161,8 +198,9 @@ mcp_server/sections.py      filing index and 10-K section extraction
 mcp_server/xbrl.py          XBRL fact lookup and claim checking
 app/main.py                 FastAPI job API and SSE progress
 app/store.py                job records in Postgres
+render.yaml                 hosted deployment on Render
 app/worker.py               Redis queue worker that runs the agent
-app/static/index.html       web page: ask, watch progress, read the checked claims
+web/                        React app: ask, watch progress, read the checked claims
 evals/                      golden set, scorer, runner
 tests/                      pytest suite
 ```
@@ -179,4 +217,6 @@ tests/                      pytest suite
 - [x] Web UI
 - [x] Several workers safely (per-worker processing lists), Postgres connection pool
 - [x] Docker image for the API and worker
-- [ ] Hosted deployment
+- [x] Quotas, health checks, failure handling, LLM fallback, claim feedback
+- [x] Render deployment file
+- [ ] Live hosted deployment

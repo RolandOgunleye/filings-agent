@@ -7,3 +7,5 @@
 .vibe-wise
 .claude
 .agents
+web/node_modules
+app/static

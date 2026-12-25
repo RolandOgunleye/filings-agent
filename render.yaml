@@ -1,0 +1,39 @@
+# Render Blueprint: dashboard.render.com > New > Blueprint > pick this repo. It asks for the values marked sync: false.
+# Costs money: background workers have no free plan. Free Postgres databases expire; use a paid plan to keep the data.
+services:
+  - type: web
+    name: filings-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - {key: PORT, value: "8000"}
+      - {key: FORWARDED_ALLOW_IPS, value: "*"}  # only Render's proxy can reach the container; gives the caller's IP
+      - {key: DAILY_JOBS_PER_CLIENT, value: "3"}
+      - {key: DAILY_JOBS, value: "8"}  # Gemini's free tier allows 20 writer calls a day, 2-3 per job
+      - {key: DATABASE_URL, fromDatabase: {name: filings-db, property: connectionString}}
+      - {key: REDIS_URL, fromService: {type: keyvalue, name: filings-queue, property: connectionString}}
+
+  - type: worker
+    name: filings-worker
+    runtime: docker
+    plan: starter
+    dockerCommand: python -m app.worker
+    envVars:
+      - {key: WORKER_ID, value: worker-1}  # fixed, so a redeployed worker finds its own unfinished job
+      - {key: LLM_PROVIDER, value: gemini}
+      - {key: GEMINI_API_KEY, sync: false}
+      - {key: SEC_USER_AGENT, sync: false}
+      - {key: DATABASE_URL, fromDatabase: {name: filings-db, property: connectionString}}
+      - {key: REDIS_URL, fromService: {type: keyvalue, name: filings-queue, property: connectionString}}
+
+  - type: keyvalue
+    name: filings-queue
+    plan: free
+    maxmemoryPolicy: noeviction  # it holds the job queue: never drop keys
+    ipAllowList: []  # reachable only from the services above
+
+databases:
+  - name: filings-db
+    plan: free
+    ipAllowList: []

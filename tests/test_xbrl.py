@@ -84,3 +84,15 @@ def test_years_are_not_amounts():
     assert x.parse_amount("Apple's revenue in FY2024 was 391,035,000,000 USD.").value == 391_035e6
     assert x.parse_amount("In 2024 revenue was $391.0 billion").value == 391e9
     assert x.parse_amount("FY2024") is None
+
+
+def test_total_revenue_wins_over_contract_revenue_in_the_same_filing():
+    def one(v):
+        return {"units": {"USD": [row(v, "0000000009-24-000001", "2024-03-15", "2024-01-31", "2023-02-01")]}}
+    facts = {"facts": {"us-gaap": {"RevenueFromContractWithCustomerExcludingAssessedTax": one(642_637e6), "Revenues": one(648_125e6)}}}
+    assert x.find_fact(facts, "revenue", "2024-01-31").value == 648_125e6  # Walmart: net sales plus membership income
+
+
+def test_prior_value_comes_from_the_same_filing():
+    assert x.find_fact(FACTS, "revenue", "2024-09-28", A24).prior_value == 383_285e6  # not the 383,000 restated later
+    assert x.find_fact(FACTS, "revenue", "2023-09-30", A23).prior_value is None
