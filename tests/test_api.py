@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 import app.main as api
 import app.worker as worker
+from redis.exceptions import TimeoutError as RedisTimeout
 
 
 class FakeStore:
@@ -56,6 +57,9 @@ class FakeQueue:
 
     async def lpush(self, name, value):
         self[name].insert(0, value)
+
+    async def lrem(self, name, count, value):
+        self[name].remove(value)
 
     async def lmove(self, src, dst, wherefrom, whereto):
         if not self[src]:
@@ -207,3 +211,37 @@ def test_stuck_job_times_out(client, monkeypatch):
     monkeypatch.setattr(worker, "JOB_TIMEOUT", 0.05)
     job = submit(client)
     assert job["status"] == "failed" and job["error"] == "TimeoutError" and job["latency_ms"] < 5000
+
+
+def test_worker_survives_a_redis_timeout_and_never_reruns_a_finished_job(client, monkeypatch):
+    class Stop(Exception):
+        pass
+
+    q, ran, pops = worker.queue, [], []
+    for status in ("queued", "done"):
+        worker.store.jobs[status] = {"status": status, "question": "q", "progress": []}
+
+    async def run(question, on_progress):
+        ran.append(question)
+        return {}
+
+    async def blmove(src, dst, timeout, *ends):
+        pops.append(1)
+        if len(pops) == 1:  # Redis claimed both jobs, but the reply never came
+            q[dst].extend(["done", "queued"])
+            raise RedisTimeout("Timeout reading from localhost:6379")
+        if not q[src]:
+            raise Stop
+        q[dst].insert(0, q[src].pop())
+        return q[dst][0]
+
+    async def init():
+        pass
+    monkeypatch.setattr(worker, "run", run)
+    monkeypatch.setenv("REDIS_URL", worker.REDIS_URL)  # main() sets it for the child process: undo that after the test
+    monkeypatch.setattr(worker, "RETRY_DELAY", 0)
+    monkeypatch.setattr(q, "blmove", blmove, raising=False)
+    monkeypatch.setattr(worker.store, "init", init, raising=False)
+    with pytest.raises(Stop):
+        asyncio.run(worker.main())
+    assert ran == ["q"] and worker.store.jobs["queued"]["status"] == "done" and q[worker.PROCESSING] == []

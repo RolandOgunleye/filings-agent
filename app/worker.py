@@ -9,8 +9,10 @@ import socket
 import time
 from functools import partial
 
+import psycopg
 import redis.asyncio as redis
 from fastapi.encoders import jsonable_encoder
+from redis.exceptions import RedisError
 
 from agents.graph import run, usage
 from app import store
@@ -23,6 +25,7 @@ PROCESSING = f"jobs:processing:{WORKER_ID}"
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
 queue = redis.from_url(REDIS_URL, decode_responses=True)  # ids as str, not bytes
 MAX_ATTEMPTS = 2  # a job that kills the worker must not come back forever
+RETRY_DELAY = 5  # seconds before trying Redis or Postgres again
 JOB_TIMEOUT = float(os.environ.get("JOB_TIMEOUT", "900"))  # seconds
 
 
@@ -39,7 +42,7 @@ def root_error(e: BaseException) -> str:
 
 async def work(job_id: str):
     job = await store.get(job_id)
-    if job is None:  # the row was deleted while its id was queued
+    if job is None or job["status"] in ("done", "failed"):  # deleted while queued, or finished but its claim wasn't released
         return
     attempts = job.get("attempts", 0) + 1
     if attempts > MAX_ATTEMPTS:
@@ -70,7 +73,16 @@ async def recover():
 async def main():
     os.environ.setdefault("REDIS_URL", REDIS_URL)  # the MCP child process shares the SEC rate limit through it
     await store.init()
-    await recover()
+    while True:
+        try:
+            await consume()
+        except (RedisError, psycopg.OperationalError) as e:  # a slow or restarting dependency must not end the worker
+            log(event="dependency_down", error=repr(e))
+            await asyncio.sleep(RETRY_DELAY)
+
+
+async def consume():
+    await recover()  # also after an error: a pop can time out here yet still have claimed a job
     while True:
         # atomic pop + claim. Waits at most 2s: redis-py 8 times out reads after 5s, so never block forever
         job_id = await queue.blmove(QUEUE, PROCESSING, 2, "RIGHT", "LEFT")

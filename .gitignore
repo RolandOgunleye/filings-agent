@@ -7,3 +7,4 @@ __pycache__/
 *.egg-info/
 web/node_modules/
 app/static/
+evals/progress.json

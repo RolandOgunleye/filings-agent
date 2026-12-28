@@ -1,7 +1,9 @@
+import asyncio
 import json
 from pathlib import Path
 
 from agents.graph import Claim
+from evals import run as ev
 from evals.score import score, tally
 
 APPLE = {"id": "a", "company": ["AAPL", "Apple", "320193"],
@@ -71,3 +73,34 @@ def test_a_verified_claim_with_the_wrong_value_fails():
     assert score(case, says("Revenue in fiscal 2024 was $648.1 billion"))[0]
     assert score(case, says("WMT revenue FY2024 = 648,125,000,000 USD"))[0]
     assert not score(case, says("Revenue was $642.6 billion"))[0]
+
+
+def test_full_run_stops_at_the_quota_and_resumes(monkeypatch, tmp_path):
+    class Quota(Exception):
+        code = 429
+
+    asked, limit = [], 2
+
+    async def agent(question, on_progress):
+        if len(asked) >= limit:
+            raise ExceptionGroup("unhandled errors in a TaskGroup", [Quota("429 RESOURCE_EXHAUSTED")])  # as the MCP client does
+        asked.append(question)
+        return {"claims": [claim(2024), claim(2023)]}
+    (tmp_path / "golden.json").write_text("[]")
+    (tmp_path / "score.py").write_text("")
+    monkeypatch.setattr(ev, "HERE", tmp_path)
+    monkeypatch.setattr(ev, "PROGRESS", tmp_path / "progress.json")
+    monkeypatch.setattr(ev, "CASES", [APPLE | {"id": i, "question": i} for i in "abc"])
+    monkeypatch.setattr(ev, "run", agent)
+    assert asyncio.run(ev.main([])) == 2 and not (tmp_path / "results.json").exists()  # the quota is not a wrong answer
+    limit = 9
+    assert asyncio.run(ev.main([])) == 0 and asked == ["a", "b", "c"]
+    assert json.loads((tmp_path / "results.json").read_text())["passed"] == 3
+    monkeypatch.setattr(ev, "version", lambda: "new code")
+    asyncio.run(ev.main([]))
+    assert len(asked) == 6  # old results are not mixed with new code
+
+
+def test_a_judge_outage_is_not_scored():
+    down = claim(2024, status="unverified").model_copy(update={"reason": "check failed: 429 RESOURCE_EXHAUSTED"})
+    assert ev.outage_in({"claims": [down]}) and not ev.outage_in({"claims": [claim(2024)]})
