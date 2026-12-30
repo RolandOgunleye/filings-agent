@@ -245,3 +245,12 @@ def test_worker_survives_a_redis_timeout_and_never_reruns_a_finished_job(client,
     with pytest.raises(Stop):
         asyncio.run(worker.main())
     assert ran == ["q"] and worker.store.jobs["queued"]["status"] == "done" and q[worker.PROCESSING] == []
+
+
+def test_job_survives_postgres_going_down_while_it_reports_progress(client, monkeypatch):
+    fake_agent(monkeypatch)
+
+    async def down(job_id, msg):
+        raise worker.psycopg.OperationalError("terminating connection")
+    monkeypatch.setattr(worker.store, "add_progress", down)
+    assert submit(client)["status"] == "done"

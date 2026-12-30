@@ -9,7 +9,13 @@ DSN = os.environ.get("DATABASE_URL", "postgresql://filings:filings@localhost:554
 
 
 # connections are reused instead of opened per query; opened in init(), so importing needs no database
-pool = ConnectionPool(DSN, min_size=1, max_size=10, timeout=5, kwargs={"autocommit": True}, open=False)
+def new_pool() -> ConnectionPool:
+    # check: a Postgres restart kills idle connections; test each one before use and replace the dead ones
+    return ConnectionPool(DSN, min_size=1, max_size=10, timeout=5, kwargs={"autocommit": True}, open=False,
+                          check=ConnectionPool.check_connection)
+
+
+pool = new_pool()
 
 
 def query(sql: str, params=()):

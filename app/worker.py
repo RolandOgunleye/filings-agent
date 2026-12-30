@@ -40,6 +40,13 @@ def root_error(e: BaseException) -> str:
     return str(e) or type(e).__name__  # e.g. TimeoutError has no message
 
 
+async def report_progress(job_id: str, msg: str):
+    try:
+        await store.add_progress(job_id, msg)
+    except psycopg.OperationalError as e:  # progress is only for display: losing a line must not fail the job
+        log(event="progress_lost", job_id=job_id, error=repr(e))
+
+
 async def work(job_id: str):
     job = await store.get(job_id)
     if job is None or job["status"] in ("done", "failed"):  # deleted while queued, or finished but its claim wasn't released
@@ -53,7 +60,7 @@ async def work(job_id: str):
     usage.set(tokens)
     start = time.monotonic()
     try:
-        result = await asyncio.wait_for(run(job["question"], on_progress=partial(store.add_progress, job_id)), JOB_TIMEOUT)
+        result = await asyncio.wait_for(run(job["question"], on_progress=partial(report_progress, job_id)), JOB_TIMEOUT)
         end = {"status": "done", "result": jsonable_encoder(result)}  # claims are pydantic, not JSON
     except Exception as e:  # noqa: BLE001 — any crash must end as a failed job, not a stuck "running" one
         end = {"status": "failed", "error": root_error(e)}

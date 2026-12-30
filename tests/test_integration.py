@@ -43,6 +43,20 @@ def test_job_record_round_trip():
     asyncio.run(go())
 
 
+def test_a_connection_killed_by_a_postgres_restart_is_replaced():
+    pool = store.new_pool()
+    pool.open(wait=True)
+    try:
+        with pool.connection() as conn:
+            pid = conn.info.backend_pid
+        with psycopg.connect(store.DSN, autocommit=True) as admin:
+            admin.execute("SELECT pg_terminate_backend(%s, 2000)", (pid,))
+        with pool.connection() as conn:
+            assert conn.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        pool.close()
+
+
 def test_processes_share_one_sec_rate_limit():
     async def go():
         key = f"test:{uuid4().hex}"
