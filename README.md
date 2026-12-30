@@ -2,6 +2,10 @@
 
 Ask a question about a public company and get an answer from its annual report to the SEC. Every claim links to the passage or figure it came from and shows whether it passed a check.
 
+![Asking how much Adobe's revenue grew. The model says 10.3%, the check calculates 10.8% and marks the claim as not verified, then a source passage is opened.](docs/demo.gif)
+
+The wait is cut from this recording. The question took 110 seconds on a laptop.
+
 For "How much did Apple's revenue grow in fiscal 2024?" it returns:
 
 - FY2024 revenue was $391,035M (matches the SEC data)
