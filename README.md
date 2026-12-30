@@ -1,30 +1,33 @@
-# Verified Filings Research Agent
+# Filings Agent
 
-A research assistant that answers analyst-style questions about public companies using their official SEC filings, and checks every claim before showing it.
+Ask a question about a public company and get an answer from its annual report to the SEC. Every claim links to the passage or figure it came from and shows whether it passed a check.
 
-It breaks a question into sub-tasks, pulls filing sections and financial data through a custom MCP server, and writes a report in which every claim cites its sources. Each number is then compared **in code** against the company's XBRL data, and each sentence is checked against the passage it cites. Weak claims get one more round of research. Anything still unsupported is removed and reported as an error.
+For "How much did Apple's revenue grow in fiscal 2024?" it returns:
 
-> Research assistance, not investment advice. It never says whether to buy or sell anything.
+- FY2024 revenue was $391,035M (matches the SEC data)
+- FY2023 revenue was $383,285M (matches the SEC data)
+- Revenue grew 2.02% (calculated from those two figures)
 
-## Why
+It covers 10-K and 40-F annual reports, not quarterly ones. It is a research tool and doesn't give investment advice.
 
-Reading filings takes hours, and general-purpose chatbots confidently make up numbers. This tool is faster than reading and safer than a chatbot because it proves its claims.
+## Why the numbers are checked in code
 
-| Typical research agent | This project |
-|---|---|
-| Cites a web page somewhere near the claim | Cites the exact filing, year and section |
-| Numbers come from the model's text | Every number is checked in code against XBRL |
-| "Cited" is assumed to mean "supported" | A verifier checks each claim against its cited passage |
+An earlier version only checked a number in code if the model had labelled it, for example as revenue. Unlabelled claims went to a second model to judge. In testing that model approved "Intel's revenue in fiscal 2023 was $254.3 billion." The real figure is $54.2 billion.
 
-## Example
+Now company totals such as revenue and net income, and their growth, are compared in code, labelled or not, with the XBRL data the company filed. Any other number has to appear in the cited passage before the model is asked about it.
 
-"How much did Apple's revenue grow in fiscal 2024?" returns three verified claims:
+Companies had a similar problem. Asked about a company that doesn't exist, the agent picked a real one and reported its figures as verified. It now has to confirm which company the question means, and it reports nothing if it can't.
 
-- FY2024 revenue was $391,035M, which matches XBRL.
-- FY2023 revenue was $383,285M, which matches XBRL.
-- Revenue grew 2.02%, computed from the two XBRL values.
+## Results
 
-Each claim is printed with its status (`verified`, `mismatch`, `unverified`…), the reason, and its source ids.
+I test it with 30 questions that have known answers, using two small models that run on a laptop (`qwen3:4b` and `gemma3:4b`).
+
+| Version | Passed | Median time |
+|---|---|---|
+| Before the company and number checks (Dec 27, 2026) | 23 of 30 | 52 s |
+| After (Dec 30, 2026) | 30 of 30 | 56 s |
+
+Each score is from one run. I used these same questions to find and fix the problems above, so expect a lower score on new ones. Some questions are slow: Walmart's revenue took 11 minutes and Pfizer's 15, because the models wrote far more text than they needed to.
 
 ## How it works
 
@@ -47,21 +50,22 @@ Verifier ──► numbers vs XBRL (in code), text vs cited passage
 report + errors          (every run traced in LangSmith)
 ```
 
-- **Planner** turns the question into structured sub-tasks (company, fiscal year, what to find).
-- **Researchers** run in parallel. Each one calls MCP tools and records evidence with a source id. A failed tool call becomes an error, not a crash.
-- **Synthesizer** writes claims. Claims that cite unknown sources are dropped.
-- **Verifier** checks each claim. Growth figures are computed in plain Python, never by the model. Mismatches are kept as real contradictions. Unsupported, partial or unverified claims go back to the researchers once.
+- **Planner:** splits the question into sub-tasks, each with a company, a fiscal year and what to look for.
+- **Researchers:** run in parallel and collect evidence through MCP tools. If a tool call fails, the error goes in the report and the run continues.
+- **Synthesizer:** writes the claims. A claim that cites a source the researchers didn't find is dropped.
+- **Verifier:** checks each claim. Weak claims get one more round of research. After that, unsupported claims are removed and listed as errors. Claims it couldn't fully confirm stay in the report, labelled `partial`, `unverified` or `mismatch`.
 
 ### MCP tools (`mcp_server/`)
 
 | Tool | What it does |
 |---|---|
 | `resolve_company` | Ticker or name → SEC CIK |
-| `get_passages` | Ranked passages from a 10-K's sections for a fiscal year |
+| `confirm_company` | Checks that the company found is the one in the question, by its SEC name or by how often that year's filing uses the name ("Google" for Alphabet) |
+| `get_passages` | Ranked passages from the 10-K or 40-F for a fiscal year |
 | `get_fact` | The XBRL value of a metric as reported in that year's annual filing |
 | `check_claim` | Compares a number quoted in a claim against XBRL |
 
-Supported metrics include revenue, net income, operating income and operating cash flow, with both US-GAAP and IFRS concepts. The EDGAR client stays under the SEC's 10 requests/second limit and caches responses.
+It can check revenue, net income, operating income, operating cash flow, total assets, total liabilities and cash, under US-GAAP or IFRS. The EDGAR client stays under the SEC's 10 requests/second limit and caches responses.
 
 ## Stack
 
@@ -70,6 +74,7 @@ Supported metrics include revenue, net income, operating income and operating ca
 - **Tools:** custom MCP server (official `mcp` Python SDK, stdio)
 - **Data:** SEC EDGAR filings and XBRL company facts
 - **API:** FastAPI; job records in Postgres (`psycopg`), job queue in Redis
+- **Web app:** React, TypeScript, Vite
 - **Observability:** LangSmith
 - **Tests:** pytest
 
@@ -178,7 +183,14 @@ cd web && npm test
 
 ### Evals
 
-`evals/golden.json` holds questions with known answers. A case passes when every expected fact comes back as a verified claim about the right company; no-answer cases pass only if nothing is verified. An expected fact can name its own company (comparisons) require `"growth": true` (the percentage itself must be verified), or give the `"value"` the claim must state. A `"mentions"` case needs a verified text claim containing one of its words. `"company": [""]` matches any company.
+`evals/golden.json` has 30 questions with known answers. A case passes when every expected fact comes back as a verified claim about the right company. Some questions have no answer, such as one about a made-up company, and those pass only if nothing is verified.
+
+Options for an expected fact:
+
+- `"company"`: which company it is about, for comparisons. `[""]` matches any company.
+- `"growth": true`: the percentage itself must be verified.
+- `"value"`: the figure the claim must state.
+- `"mentions"`: a verified text claim must contain one of these words.
 
 ```bash
 python -m evals.run                 # all cases, real LLM calls
@@ -186,7 +198,7 @@ python -m evals.run apple-growth    # one case
 EVAL_RUNS=3 python -m evals.run     # each case 3 times; flags cases that pass only sometimes
 ```
 
-CI runs `pytest` on every push and the evals weekly or on demand (Actions → evals → Run workflow), with Gemini. Add `GEMINI_API_KEY` and `SEC_USER_AGENT` as repository secrets.
+CI runs `pytest` on every push and six of the evals weekly or on demand (Actions → evals → Run workflow), with Gemini. Add `GEMINI_API_KEY` and `SEC_USER_AGENT` as repository secrets.
 
 ## Layout
 
@@ -204,19 +216,3 @@ web/                        React app: ask, watch progress, read the checked cla
 evals/                      golden set, scorer, runner
 tests/                      pytest suite
 ```
-
-## Roadmap
-
-- [x] EDGAR MCP server with XBRL verification
-- [x] LangGraph agent with a verify-and-retry loop
-- [x] LangSmith tracing; survives the MCP server dying mid-run
-- [x] FastAPI service with a job queue (`POST /research`, `GET /jobs/{id}`, streamed progress)
-- [x] Postgres job store, Docker Compose
-- [x] Redis job queue with a separate worker process
-- [x] Golden-set evals in CI
-- [x] Web UI
-- [x] Several workers safely (per-worker processing lists), Postgres connection pool
-- [x] Docker image for the API and worker
-- [x] Quotas, health checks, failure handling, LLM fallback, claim feedback
-- [x] Render deployment file
-- [ ] Live hosted deployment

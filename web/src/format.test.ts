@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { citedSources, reportAsText, sourceName } from "./format.ts";
+import { citedSources, companyNames, reportAsText, sourceName } from "./format.ts";
 
 const passage = { source_id: "0000320193-24-000123:aapl.htm:Item 1A:b7a9", text: "t", url: "https://sec.gov/a" };
 
@@ -11,6 +11,12 @@ test("source ids become readable names", () => {
 
 test("repeated and unknown citations are dropped", () => {
   assert.deepEqual(citedSources([passage.source_id, "gone", passage.source_id], [passage]), [passage]);
+});
+
+test("a claim names the SEC company behind it once, and older reports without one still work", () => {
+  const alphabet = { ...passage, company: "Alphabet Inc." };
+  assert.equal(companyNames([alphabet, { ...alphabet, source_id: "x" }, passage]), "Alphabet Inc.");
+  assert.equal(companyNames([passage]), "");
 });
 
 test("copied report keeps each claim's status and link", () => {

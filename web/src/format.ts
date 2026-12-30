@@ -21,9 +21,15 @@ export function citedSources(ids: string[], evidence: Evidence[]): Evidence[] {
   return [...new Set(ids)].flatMap((id) => byId.get(id) ?? []);
 }
 
+/** The official SEC names behind a claim, so a reader can spot data from the wrong company. */
+export const companyNames = (sources: Evidence[]) => [...new Set(sources.flatMap((s) => s.company ?? []))].join(", ");
+
 export function reportAsText(job: Job): string {
-  const claims = (job.result?.claims ?? []).map((c) =>
-    [`- [${statusLabel(c.status)}] ${c.text}`,
-      ...citedSources(c.source_ids, job.result?.evidence ?? []).map((s) => `  ${sourceName(s.source_id)}, ${s.url}`)].join("\n"));
+  const claims = (job.result?.claims ?? []).map((c) => {
+    const sources = citedSources(c.source_ids, job.result?.evidence ?? []);
+    const company = companyNames(sources);
+    return [`- [${statusLabel(c.status)}] ${c.text}`, ...(company ? [`  Company: ${company}`] : []),
+      ...sources.map((s) => `  ${sourceName(s.source_id)}, ${s.url}`)].join("\n");
+  });
   return [job.question, claims.join("\n"), "Research assistance, not investment advice."].join("\n\n");
 }

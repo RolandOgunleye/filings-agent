@@ -23,7 +23,7 @@ from mcp import StdioServerParameters
 from mcp.client import Client
 from pydantic import BaseModel, Field
 
-from mcp_server.xbrl import METRICS, parse_amount
+from mcp_server.xbrl import METRICS, missing_numbers, named_metrics, parse_amount, states_total
 
 # ollama (default): local, free, no rate limits. gemini: free tier, 20 requests/day on the writer model
 PROVIDER = os.environ.get("LLM_PROVIDER", "ollama")
@@ -41,6 +41,7 @@ Metric = Literal[tuple(METRICS)]
 
 class SubTask(BaseModel):
     id: str
+    company_name: str = Field(description="The company exactly as the question writes it, e.g. Google")
     company: str = Field(description="Ticker (e.g. AAPL) or CIK. Never a company name.")
     fiscal_year: int
     query: str = Field(description="Words to search the annual filing for")
@@ -154,9 +155,11 @@ async def planner(state: State):
     plan = await ask(WRITER, Plan, (
         "Split this analyst question about SEC annual filings into 1-6 research sub-tasks.\n"
         f"Metrics with XBRL data: {', '.join(METRICS)}. For growth questions, add a sub-task for the prior year.\n"
-        "Use tickers. If the company or period can't be worked out, leave subtasks empty and say what's missing.\n\n"
+        "Use tickers for company, and copy company_name from the question. If the company or period can't be worked out, leave subtasks empty and say what's missing.\n\n"
         f"Question: {state['question']}"))
-    return {"subtasks": add_prior_years(state["question"], plan.subtasks[:6]), "note": plan.need_more_detail or ""}
+    named = named_metrics(state["question"])  # small models plan "find Apple's revenue" and leave metrics empty
+    tasks = [t.model_copy(update={"metrics": list(dict.fromkeys([*t.metrics, *named]))}) for t in plan.subtasks[:6]]
+    return {"subtasks": add_prior_years(state["question"], tasks), "note": plan.need_more_detail or ""}
 
 
 GROWTH = re.compile(r"\b(grow|growth|grew|chang\w*|increas\w*|decreas\w*|declin\w*|compar\w*)\b", re.I)
@@ -171,26 +174,23 @@ def add_prior_years(question: str, tasks: list[SubTask]) -> list[SubTask]:
                     for t in tasks if t.metrics and (t.company, t.fiscal_year - 1) not in have]
 
 
-async def company_id(config, company: str) -> str:
-    """Tickers and CIKs pass through. Small models often write a name ('Apple') despite the prompt:
-    resolve it and take the best-ranked candidate's CIK instead of failing every tool call."""
-    if company.isdigit() or company.isupper() and " " not in company and len(company) <= 6:
-        return company
-    hits = (await call(config, "resolve_company", {"query": company})).get("candidates", [])
-    return str(hits[0]["cik"]) if hits else company  # no hit: let the tools report not_found
-
-
 async def researcher(state: dict, config):
     t: SubTask = state["subtask"]
     ev, errs = [], []
-    try:
-        t = t.model_copy(update={"company": await company_id(config, t.company)})
-    except Exception as e:  # resolving is best effort; the tools below report a bad company
-        errs.append(f"{t.id} resolve: {e}")
+    if "question" in state:  # not on a retry: those use the CIK of evidence that was confirmed here
+        try:
+            r = await call(config, "confirm_company", {"question": state["question"], "name": t.company_name, "ticker": t.company,
+                                                       "fiscal_year": t.fiscal_year})
+        except Exception as e:
+            r = {"reason": str(e)}
+        if r.get("status") != "ok":  # no evidence at all: numbers for the wrong company would pass every later check
+            return {"evidence": [], "errors": [f"{t.id} company: {r.get('reason')}"]}
+        t = t.model_copy(update={"company": str(r["company"]["cik"])})
     try:
         r = await call(config, "get_passages", {"company": t.company, "fiscal_year": t.fiscal_year, "query": t.query, "k": 6})
         if r.get("status") == "ok":
-            ev += [{"source_id": p["id"], "text": p["text"], "url": p["url"]} for p in r["passages"]]
+            ev += [{"source_id": p["id"], "text": p["text"], "url": p["url"], "cik": r["company"]["cik"],
+                    "company": r["company"]["name"]} for p in r["passages"]]
         else:
             errs.append(f"{t.id} passages: {r.get('reason')}")
     except Exception as e:  # one failed tool must never crash the graph
@@ -203,8 +203,8 @@ async def researcher(state: dict, config):
                 continue
             f = r["fact"]
             ev.append({"source_id": f"xbrl:{f['accn']}:{m}:{f['end']}", "fact": f | {"fiscal_year": t.fiscal_year, "cik": r["company"]["cik"]},
-                       "text": f"{r['company']['ticker']} {m} FY{t.fiscal_year} = {f['value']:,.0f} {f['unit']}",
-                       "url": r["filing"]["url"]})
+                       "text": f"{r['company']['ticker'] or t.company} {m} FY{t.fiscal_year} = {f['value']:,.0f} {f['unit']}",
+                       "url": r["filing"]["url"], "company": r["company"]["name"]})
         except Exception as e:
             errs.append(f"{t.id} {m}: {e}")
     return {"evidence": ev, "errors": errs}
@@ -316,8 +316,10 @@ def facts_for(evidence: list[dict], c: Claim) -> dict[int, float]:
 
 
 def cik_of(evidence: list[dict], c: Claim) -> str:
-    """The CIK from the claim's cited facts; the model's own company field may be a name, not a ticker."""
-    return next((str(e["fact"]["cik"]) for e in evidence if e.get("fact") and e["source_id"] in c.source_ids), c.company)
+    """The CIK of what the claim cites, facts first; the model's own company field may be a name or made up."""
+    cited = [e for e in evidence if e["source_id"] in c.source_ids]
+    return next((str(cik) for e in sorted(cited, key=lambda e: "fact" not in e)
+                 if (cik := e.get("fact", e).get("cik"))), c.company)
 
 
 class Judgement(BaseModel):
@@ -325,22 +327,37 @@ class Judgement(BaseModel):
     reason: str
 
 
+async def check_metric(c: Claim, evidence: list[dict], config) -> tuple[str, str]:
+    """Compare a claim that has a metric with XBRL, in code."""
+    if PCT.search(c.text) or states_change(c.text):
+        vals = facts_for(evidence, c)
+        if c.fiscal_year not in vals or c.fiscal_year - 1 not in vals:
+            return "unverified", "growth needs both years' XBRL facts cited"
+        compare = growth_check if PCT.search(c.text) else change_check
+        return compare(c.text, vals[c.fiscal_year], vals[c.fiscal_year - 1])
+    r = await call(config, "check_claim", {"company": cik_of(evidence, c), "metric": c.metric,
+                                           "fiscal_year": c.fiscal_year, "claim": c.text})
+    return r.get("status", "unverified"), r.get("reason", "")
+
+
 async def check(c: Claim, by_id: dict, evidence: list[dict], config) -> Claim:
     c = c.model_copy()
     try:
-        if c.metric and (PCT.search(c.text) or states_change(c.text)):
-            vals = facts_for(evidence, c)
-            if c.fiscal_year in vals and c.fiscal_year - 1 in vals:
-                compare = growth_check if PCT.search(c.text) else change_check
-                c.status, c.reason = compare(c.text, vals[c.fiscal_year], vals[c.fiscal_year - 1])
-            else:
-                c.status, c.reason = "unverified", "growth needs both years' XBRL facts cited"
-        elif c.metric:
-            r = await call(config, "check_claim", {"company": cik_of(evidence, c), "metric": c.metric,
-                                                   "fiscal_year": c.fiscal_year, "claim": c.text})
-            c.status, c.reason = r.get("status", "unverified"), r.get("reason", "")
+        if c.metric:
+            c.status, c.reason = await check_metric(c, evidence, config)
         else:
+            # the judge alone must never pass a number: it once approved Intel revenue of $254.3 billion (really $54.2)
             cited = "\n".join(f"[{s}] {by_id[s]['text'][:3000]}" for s in c.source_ids)
+            named = named_metrics(c.text)
+            if len(named) == 1 and states_total(c.text, named[0]) and (PCT.search(c.text) or parse_amount(c.text)):
+                as_metric = cite_facts(c.model_copy(update={"metric": named[0]}), evidence)
+                status, reason = await check_metric(as_metric, evidence, config)
+                if status == "verified":
+                    return as_metric.model_copy(update={"status": status, "reason": reason})
+                if status == "mismatch":
+                    return c.model_copy(update={"status": "unverified", "reason": reason})
+            if missing := missing_numbers(c.text, cited):
+                return c.model_copy(update={"status": "unverified", "reason": f"not in the cited passage: {', '.join(missing)}"})
             j = await ask(JUDGE, Judgement, f"Claim: {c.text}\n\nCited passages:\n{cited}\n\n"
                                             "Do these passages alone support the claim?")
             c.status = {"supported": "verified", "partially_supported": "partial", "unsupported": "unsupported"}[j.verdict]
@@ -360,10 +377,11 @@ def retry_tasks(claims: list[Claim], evidence: list[dict]) -> list[SubTask]:
     for i, c in enumerate(claims):
         if c.status not in RETRY:
             continue
-        task = SubTask(id=f"retry{i}", company=cik_of(evidence, c), fiscal_year=c.fiscal_year,
-                       query=c.text, metrics=[c.metric] if c.metric else [])
+        cik = cik_of(evidence, c)
+        task = SubTask(id=f"retry{i}", company_name=cik, company=cik, fiscal_year=c.fiscal_year,
+                       query=c.text, metrics=[c.metric] if c.metric else named_metrics(c.text))
         out.append(task)
-        if c.metric and PCT.search(c.text):  # growth needs the prior year's fact too
+        if task.metrics and PCT.search(c.text):  # growth needs the prior year's fact too
             out.append(task.model_copy(update={"id": f"retry{i}-prior", "fiscal_year": c.fiscal_year - 1}))
     return out
 
@@ -385,7 +403,7 @@ async def verifier(state: State, config):
 
 
 def after_planner(state: State):
-    return [Send("researcher", {"subtask": t}) for t in state["subtasks"]] or END
+    return [Send("researcher", {"subtask": t, "question": state["question"]}) for t in state["subtasks"]] or END
 
 
 def after_verifier(state: State):

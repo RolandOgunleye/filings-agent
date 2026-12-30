@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import httpx
+import pytest
 
 from mcp_server import sections as s
 from mcp_server.edgar_client import EdgarClient
@@ -92,3 +93,13 @@ def test_get_sections_follows_proxy_stub_one_hop(tmp_path):
     assert [p["text"] for p in item11] == ["We pay people."]
     assert item11[0]["form"] == "DEF 14A" and item11[0]["url"].endswith("proxy.htm")
     assert r["filing"]["form"] == "10-K"
+
+
+def test_years_before_a_reorganisation_come_from_the_predecessor(monkeypatch):
+    async def rows(client, cik):
+        if cik == 34088:
+            yield {"form": "10-K", "reportDate": "2024-12-31", "filingDate": "2025-02-19", "accessionNumber": "a-1", "primaryDocument": "x.htm"}
+    monkeypatch.setattr("mcp_server.sections._filing_rows", rows)
+    assert asyncio.run(s.find_annual(None, 2115436, 2024)).cik == 34088
+    with pytest.raises(LookupError):
+        asyncio.run(s.find_annual(None, 2115436, 2019))

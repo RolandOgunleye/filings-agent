@@ -6,9 +6,9 @@ on:
 jobs:
   golden-set:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
-      LLM_PROVIDER: gemini  # no GPU on CI runners; a weekly run fits the free tier
+      LLM_PROVIDER: gemini  # no GPU on CI runners
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
     steps:
@@ -16,4 +16,5 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.11", cache: pip}
       - run: pip install -e .
-      - run: python -m evals.run
+      # six cases: the free tier allows 20 writer calls a day and a case takes 1 to 3. Run the full set locally
+      - run: python -m evals.run apple-growth apple-vs-microsoft costco-net-income apple-supply-risk no-such-year made-up-company

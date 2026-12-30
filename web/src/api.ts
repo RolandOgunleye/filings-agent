@@ -1,5 +1,5 @@
 export type Claim = { text: string; status: string; reason: string; source_ids: string[] };
-export type Evidence = { source_id: string; text: string; url: string };
+export type Evidence = { source_id: string; text: string; url: string; company?: string | null }; // company = its official SEC name
 export type Result = { claims?: Claim[]; evidence?: Evidence[]; errors?: string[]; note?: string };
 export type Job = {
   status: "queued" | "running" | "done" | "failed";

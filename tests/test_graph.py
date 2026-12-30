@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from agents import graph as g
 
@@ -99,28 +100,33 @@ def test_slow_threaded_progress_callback_does_not_stall_run(monkeypatch):
     assert seen == ["planning", "researching 2 sub-tasks", "verifying 1 claims"]
 
 
-def test_company_names_resolve_to_the_best_candidate_cik():
+def test_an_unconfirmed_company_gets_no_research():
     calls = []
 
-    class FakeResult:
-        is_error = False
-        def __init__(self, text):
-            self.content = [type("C", (), {"text": text})()]
-
     class FakeMCP:
-        async def call_tool(self, name, args):
-            calls.append(args["query"])
-            return FakeResult('{"status": "ok", "candidates": [{"cik": 320193, "ticker": "AAPL"}, {"cik": 1418121}]}')
+        ok = False
 
-    config = {"configurable": {"mcp": FakeMCP()}}
-    assert asyncio.run(g.company_id(config, "Apple Inc.")) == "320193"
-    assert asyncio.run(g.company_id(config, "AAPL")) == "AAPL"      # tickers and CIKs skip the lookup
-    assert asyncio.run(g.company_id(config, "320193")) == "320193"
-    assert calls == ["Apple Inc."]
+        async def call_tool(self, name, args):
+            calls.append((name, args.get("company")))
+            out = {"confirm_company": {"status": "ok", "company": {"cik": 320193}} if self.ok else {"status": "not_found", "reason": "who?"},
+                   "get_passages": {"status": "ok", "company": {"cik": 320193, "name": "Apple Inc."},
+                                    "passages": [{"id": "p", "text": "t", "url": "u"}]}}[name]
+            return type("R", (), {"is_error": False, "content": [type("C", (), {"text": json.dumps(out)})()]})()
+
+    mcp, t = FakeMCP(), g.SubTask(id="1", company_name="Zorblax", company="GD", fiscal_year=2023, query="q")
+    config = {"configurable": {"mcp": mcp}}
+    out = asyncio.run(g.researcher({"subtask": t, "question": "Zorblax?"}, config))
+    assert out == {"evidence": [], "errors": ["1 company: who?"]} and calls == [("confirm_company", None)]
+    mcp.ok = True
+    ev = asyncio.run(g.researcher({"subtask": t, "question": "Apple?"}, config))["evidence"]
+    assert calls[-1] == ("get_passages", "320193") and ev[0]["company"] == "Apple Inc."
+    # a retry searches the company of the cited passage, never one the writer names
+    claim = g.Claim(text="t", source_ids=["p"], company="GD", fiscal_year=2024, status="partial")
+    assert g.retry_tasks([claim], ev)[0].company == "320193"
 
 
 def test_growth_questions_always_fetch_the_prior_year():
-    t = g.SubTask(id="a", company="AAPL", fiscal_year=2024, query="revenue", metrics=["revenue"])
+    t = g.SubTask(id="a", company_name="Apple", company="AAPL", fiscal_year=2024, query="revenue", metrics=["revenue"])
     assert [x.fiscal_year for x in g.add_prior_years("How much did revenue grow?", [t])] == [2024, 2023]
     assert [x.fiscal_year for x in g.add_prior_years("What was revenue?", [t])] == [2024]
 
@@ -180,3 +186,41 @@ def test_change_and_level_are_told_apart():
     assert g.states_change("Revenue fell by $41.8 billion") and g.states_change("a decline of US$3 million")
     for level in ("Revenue fell to $58.5 billion", "Revenue was $58.5 billion, a decrease of $41.8 billion", "Revenue grew 2%"):
         assert not g.states_change(level)
+
+
+def test_the_judge_alone_never_passes_a_number(monkeypatch):
+    """Claims the writer left without a metric; both Intel ones were once shown as verified."""
+    def fact(y, v):
+        return {"source_id": f"f{y}", "text": "x", "fact": {"metric": "revenue", "fiscal_year": y, "cik": 50863, "value": v}}
+    passage = {"source_id": "p", "text": "Net revenue 53,101 54,228. Foundry revenue 17,543. Export rules may hurt sales."}
+    ev, judged = [passage, fact(2024, 53_101e6), fact(2023, 54_228e6)], []
+
+    async def judge(model, schema, prompt):
+        judged.append(prompt)
+        return g.Judgement(verdict="supported", reason="looks right")
+
+    async def call(config, name, args):
+        stated, actual = g.parse_amount(args["claim"]), {2024: 53_101e6, 2023: 54_228e6}[args["fiscal_year"]]
+        return {"status": "verified" if abs(stated.value - actual) <= stated.tolerance else "mismatch", "reason": "r"}
+    monkeypatch.setattr(g, "ask", judge)
+    monkeypatch.setattr(g, "call", call)
+
+    def status(text, year=2024):
+        c = g.Claim(text=text, source_ids=["p"], company="Intel", fiscal_year=year)
+        return asyncio.run(g.check(c, {e["source_id"]: e for e in ev}, ev, None)).status
+    assert status("Intel's revenue in fiscal 2023 was $254.3 billion.", 2023) == "unverified"
+    assert status("Intel's revenue in fiscal 2024 decreased by 1.5% compared to fiscal 2023.") == "unverified"
+    assert status("Intel's revenue in fiscal 2024 was $17.5 billion") == "unverified"   # in the passage, but Foundry's
+    assert status("Foundry margin was 12.5%") == "unverified"
+    assert not judged
+    assert status("Intel's revenue fell 2.1% in fiscal 2024") == "verified" and not judged  # settled in code
+    assert status("Foundry revenue was $17.5 billion") == "verified" and len(judged) == 1
+    assert status("Export rules may hurt sales") == "verified" and len(judged) == 2
+
+
+def test_the_plan_gets_the_metrics_the_question_names(monkeypatch):
+    async def plan(*a):
+        return g.Plan(subtasks=[g.SubTask(id="1", company_name="Apple", company="AAPL", fiscal_year=2024, query="q")])
+    monkeypatch.setattr(g, "ask", plan)
+    tasks = asyncio.run(g.planner({"question": "How much did Apple's revenue grow in fiscal 2024?"}))["subtasks"]
+    assert [(t.fiscal_year, t.metrics) for t in tasks] == [(2024, ["revenue"]), (2023, ["revenue"])]
