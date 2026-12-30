@@ -84,3 +84,35 @@ def test_years_are_not_amounts():
     assert x.parse_amount("Apple's revenue in FY2024 was 391,035,000,000 USD.").value == 391_035e6
     assert x.parse_amount("In 2024 revenue was $391.0 billion").value == 391e9
     assert x.parse_amount("FY2024") is None
+
+
+def test_total_revenue_wins_over_contract_revenue_in_the_same_filing():
+    def one(v):
+        return {"units": {"USD": [row(v, "0000000009-24-000001", "2024-03-15", "2024-01-31", "2023-02-01")]}}
+    facts = {"facts": {"us-gaap": {"RevenueFromContractWithCustomerExcludingAssessedTax": one(642_637e6), "Revenues": one(648_125e6)}}}
+    assert x.find_fact(facts, "revenue", "2024-01-31").value == 648_125e6  # Walmart: net sales plus membership income
+
+
+def test_prior_value_comes_from_the_same_filing():
+    assert x.find_fact(FACTS, "revenue", "2024-09-28", A24).prior_value == 383_285e6  # not the 383,000 restated later
+    assert x.find_fact(FACTS, "revenue", "2023-09-30", A23).prior_value is None
+
+
+def test_metrics_are_recognised_by_name():
+    assert x.named_metrics("How much did Apple's revenue grow?") == ["revenue"]
+    assert x.named_metrics("Net cash provided by operating activities was $1 billion") == ["operating_cash_flow"]
+    assert x.named_metrics("How much cash did Netflix hold?") == ["cash"]
+    assert x.named_metrics("Deferred revenue and cost of revenue rose; cash flow risks") == []
+    assert x.states_total("Intel's revenue in fiscal 2023 was $254.3 billion", "revenue")
+    assert x.states_total("Total net sales were $391.0 billion", "revenue")
+    assert x.states_total("Revenue grew 2%", "revenue") and x.states_total("In fiscal 2024, net sales were $1 billion", "revenue")
+    for part in ("Tesla's automotive leasing revenue increased 51%", "Comirnaty accounted for 19% of Total revenues", "Services revenue was $96.2 billion", "Apple's revenue from iPhone was $201 billion", "Apple's revenue in Greater China fell"):
+        assert not x.states_total(part, "revenue")
+
+
+def test_numbers_must_be_in_the_cited_passage():
+    table = "Net revenue $ 53,101 $ 54,228 (2)% Item 3. Data center 96.2 billion"
+    assert x.missing_numbers("Revenue was $254.3 billion", table) == ["$254.3 billion"]
+    assert x.missing_numbers("Revenue decreased by 1.5% in fiscal 2024", table) == ["1.5%"]
+    assert x.missing_numbers("Revenue was $3 billion", table) == ["$3 billion"]
+    assert x.missing_numbers("It fell 2% to $53.1 billion in FY2024 across 5 segments; data center $96.2 billion", table) == []

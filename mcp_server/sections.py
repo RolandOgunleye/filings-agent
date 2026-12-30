@@ -177,6 +177,10 @@ def _filing(cik: int, r: dict) -> Filing:
                   f"{ARCHIVES}/{cik}/{acc.replace('-', '')}/{r['primaryDocument']}")
 
 
+# shortcut: a reorganised company gets a new CIK and the SEC data doesn't link the old one; add others as they turn up
+PREDECESSOR = {2115436: 34088}  # ExxonMobil Holdings Corp (July 2026) <- Exxon Mobil Corp
+
+
 async def find_annual(client: EdgarClient, cik: int, fiscal_year: int) -> Filing:
     # shortcut: fiscal year = calendar year of the period end; FYs ending in Jan (retailers) land a year late
     amended = None
@@ -189,6 +193,8 @@ async def find_annual(client: EdgarClient, cik: int, fiscal_year: int) -> Filing
             amended = r
     if amended:
         return _filing(cik, amended)
+    if cik in PREDECESSOR:
+        return await find_annual(client, PREDECESSOR[cik], fiscal_year)
     raise LookupError(f"No 10-K or 40-F for CIK {cik} fiscal year {fiscal_year}")
 
 

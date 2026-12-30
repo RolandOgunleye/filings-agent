@@ -3,56 +3,58 @@
     "id": "apple-growth",
     "question": "How much did Apple's revenue grow in fiscal 2024?",
     "company": ["AAPL", "Apple", "320193"],
-    "expect": [{"metric": "revenue", "fiscal_year": 2024, "growth": true}, {"metric": "revenue", "fiscal_year": 2023}]
+    "expect": [{"metric": "revenue", "fiscal_year": 2024, "growth": true},
+               {"metric": "revenue", "fiscal_year": 2023, "value": 383285000000}]
   },
   {
     "id": "cnq-revenue-cad",
     "question": "What was Canadian Natural Resources' revenue in fiscal 2024?",
     "company": ["CNQ", "Canadian Natural", "1017413"],
-    "expect": [{"metric": "revenue", "fiscal_year": 2024}]
+    "expect": [{"metric": "revenue", "fiscal_year": 2024, "value": 35656000000}]
   },
   {
     "id": "msft-net-income",
     "question": "What was Microsoft's net income in fiscal 2024?",
     "company": ["MSFT", "Microsoft", "789019"],
-    "expect": [{"metric": "net_income", "fiscal_year": 2024}]
+    "expect": [{"metric": "net_income", "fiscal_year": 2024, "value": 88136000000}]
   },
   {
     "id": "alphabet-by-name",
     "question": "What was Alphabet's operating income in fiscal 2024?",
     "company": ["GOOGL", "GOOG", "Alphabet", "1652044"],
-    "expect": [{"metric": "operating_income", "fiscal_year": 2024}]
+    "expect": [{"metric": "operating_income", "fiscal_year": 2024, "value": 112390000000}]
   },
   {
     "id": "intel-decline",
     "question": "How did Intel's revenue change in fiscal 2024?",
     "company": ["INTC", "Intel", "50863"],
-    "expect": [{"metric": "revenue", "fiscal_year": 2024, "growth": true}, {"metric": "revenue", "fiscal_year": 2023}]
+    "expect": [{"metric": "revenue", "fiscal_year": 2024, "growth": true},
+               {"metric": "revenue", "fiscal_year": 2023, "value": 54228000000}]
   },
   {
     "id": "intel-loss",
     "question": "What was Intel's net income in fiscal 2024?",
     "company": ["INTC", "Intel", "50863"],
-    "expect": [{"metric": "net_income", "fiscal_year": 2024}]
+    "expect": [{"metric": "net_income", "fiscal_year": 2024, "value": 18756000000}]
   },
   {
     "id": "apple-vs-microsoft",
     "question": "Compare Apple's and Microsoft's revenue in fiscal 2024.",
     "company": ["AAPL", "Apple", "320193"],
-    "expect": [{"metric": "revenue", "fiscal_year": 2024},
-               {"metric": "revenue", "fiscal_year": 2024, "company": ["MSFT", "Microsoft", "789019"]}]
+    "expect": [{"metric": "revenue", "fiscal_year": 2024, "value": 391035000000},
+               {"metric": "revenue", "fiscal_year": 2024, "company": ["MSFT", "Microsoft", "789019"], "value": 245122000000}]
   },
   {
     "id": "nvidia-cash-flow",
     "question": "What was NVIDIA's operating cash flow in fiscal 2024?",
     "company": ["NVDA", "NVIDIA", "1045810"],
-    "expect": [{"metric": "operating_cash_flow", "fiscal_year": 2024}]
+    "expect": [{"metric": "operating_cash_flow", "fiscal_year": 2024, "value": 28090000000}]
   },
   {
     "id": "amazon-assets",
     "question": "What were Amazon's total assets at the end of fiscal 2024?",
     "company": ["AMZN", "Amazon", "1018724"],
-    "expect": [{"metric": "total_assets", "fiscal_year": 2024}]
+    "expect": [{"metric": "total_assets", "fiscal_year": 2024, "value": 624894000000}]
   },
   {
     "id": "no-such-year",
@@ -69,6 +71,119 @@
   {
     "id": "private-company",
     "question": "What was SpaceX's revenue in fiscal 2024?",
+    "company": [""],
+    "expect": []
+  },
+  {
+    "id": "tesla-revenue-growth",
+    "question": "How much did Tesla's revenue change in fiscal 2023?",
+    "company": ["TSLA", "Tesla", "1318605"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2023, "growth": true},
+               {"metric": "revenue", "fiscal_year": 2022, "value": 81462000000}]
+  },
+  {
+    "id": "meta-net-income-growth",
+    "question": "How much did Meta Platforms' net income grow in fiscal 2023?",
+    "company": ["META", "Meta", "1326801"],
+    "expect": [{"metric": "net_income", "fiscal_year": 2023, "growth": true},
+               {"metric": "net_income", "fiscal_year": 2022, "value": 23200000000}]
+  },
+  {
+    "id": "nvidia-revenue-growth",
+    "question": "How fast did NVIDIA's revenue grow in fiscal 2025?",
+    "company": ["NVDA", "NVIDIA", "1045810"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2025, "growth": true},
+               {"metric": "revenue", "fiscal_year": 2024, "value": 60922000000}]
+  },
+  {
+    "id": "shopify-revenue",
+    "question": "What was Shopify's revenue in fiscal 2024?",
+    "company": ["SHOP", "Shopify", "1594805"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2024, "value": 8880000000}]
+  },
+  {
+    "id": "costco-net-income",
+    "question": "What was Costco's net income in fiscal 2024?",
+    "company": ["COST", "Costco", "909832"],
+    "expect": [{"metric": "net_income", "fiscal_year": 2024, "value": 7367000000}]
+  },
+  {
+    "id": "walmart-revenue",
+    "question": "What was Walmart's revenue in fiscal 2024?",
+    "company": ["WMT", "Walmart", "104169"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2024, "value": 648125000000}]
+  },
+  {
+    "id": "netflix-operating-income",
+    "question": "What was Netflix's operating income in fiscal 2024?",
+    "company": ["NFLX", "Netflix", "1065280"],
+    "expect": [{"metric": "operating_income", "fiscal_year": 2024, "value": 10417614000}]
+  },
+  {
+    "id": "netflix-cash",
+    "question": "How much cash did Netflix hold at the end of fiscal 2024?",
+    "company": ["NFLX", "Netflix", "1065280"],
+    "expect": [{"metric": "cash", "fiscal_year": 2024, "value": 7804733000}]
+  },
+  {
+    "id": "coke-cash-flow",
+    "question": "What was Coca-Cola's operating cash flow in fiscal 2024?",
+    "company": ["KO", "Coca", "21344"],
+    "expect": [{"metric": "operating_cash_flow", "fiscal_year": 2024, "value": 6805000000}]
+  },
+  {
+    "id": "apple-liabilities",
+    "question": "What were Apple's total liabilities at the end of fiscal 2024?",
+    "company": ["AAPL", "Apple", "320193"],
+    "expect": [{"metric": "total_liabilities", "fiscal_year": 2024, "value": 308030000000}]
+  },
+  {
+    "id": "adobe-revenue-growth",
+    "question": "How much did Adobe's revenue grow in fiscal 2024?",
+    "company": ["ADBE", "Adobe", "796343"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2024, "growth": true},
+               {"metric": "revenue", "fiscal_year": 2023, "value": 19409000000}]
+  },
+  {
+    "id": "pfizer-decline",
+    "question": "How much did Pfizer's revenue decline in fiscal 2023?",
+    "company": ["PFE", "Pfizer", "78003"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2023, "growth": true},
+               {"metric": "revenue", "fiscal_year": 2022, "value": 100330000000}]
+  },
+  {
+    "id": "exxon-revenue",
+    "question": "What was ExxonMobil's revenue in fiscal 2024?",
+    "company": ["XOM", "Exxon", "34088"],
+    "expect": [{"metric": "revenue", "fiscal_year": 2024, "value": 349585000000}]
+  },
+  {
+    "id": "suncor-net-income-cad",
+    "question": "What was Suncor Energy's net income in fiscal 2024?",
+    "company": ["SU", "Suncor", "311337"],
+    "expect": [{"metric": "net_income", "fiscal_year": 2024, "value": 6016000000}]
+  },
+  {
+    "id": "apple-supply-risk",
+    "question": "What supply chain risks does Apple describe in its fiscal 2024 annual report?",
+    "company": ["AAPL", "Apple", "320193"],
+    "expect": [{"mentions": ["outsourc", "supplier", "supply", "manufactur"], "fiscal_year": 2024}]
+  },
+  {
+    "id": "nvidia-export-risk",
+    "question": "What does NVIDIA's fiscal 2025 annual report say about export controls?",
+    "company": ["NVDA", "NVIDIA", "1045810"],
+    "expect": [{"mentions": ["export", "licens"], "fiscal_year": 2025}]
+  },
+  {
+    "id": "microsoft-security-risk",
+    "question": "What cybersecurity risks does Microsoft describe in its fiscal 2024 annual report?",
+    "company": ["MSFT", "Microsoft", "789019"],
+    "expect": [{"mentions": ["attack", "security", "nation-state"], "fiscal_year": 2024}]
+  },
+  {
+    "id": "made-up-company",
+    "question": "What was Zorblax Dynamics' net income in fiscal 2023?",
     "company": [""],
     "expect": []
   }

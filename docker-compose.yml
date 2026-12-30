@@ -19,6 +19,8 @@ services:
   api: &app
     build: .
     profiles: [app]
+    init: true  # passes the stop signal on; as PID 1 the worker would ignore it and be killed after 10s
+    restart: on-failure  # e.g. a lost Redis connection; the worker then re-queues its own unfinished job
     env_file: .env
     environment: &env
       DATABASE_URL: postgresql://filings:${POSTGRES_PASSWORD:-filings}@postgres:5432/filings

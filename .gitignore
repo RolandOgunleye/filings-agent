@@ -5,3 +5,6 @@ __pycache__/
 .pytest_cache/
 .vibe-wise/
 *.egg-info/
+web/node_modules/
+app/static/
+evals/progress.json

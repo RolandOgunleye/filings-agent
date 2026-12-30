@@ -3,9 +3,29 @@ on: [push, pull_request]
 jobs:
   pytest:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env: {POSTGRES_USER: filings, POSTGRES_PASSWORD: filings, POSTGRES_DB: filings}
+        ports: ["55432:5432"]
+        options: --health-cmd "pg_isready -U filings" --health-interval 2s --health-retries 15
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: "3.11", cache: pip}
       - run: pip install -e . pytest
-      - run: pytest -q   # offline: agent, store and queue are faked
+      - run: pytest -q   # no LLM or SEC calls: the agent is faked
+  web:
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: web}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: "22", cache: npm, cache-dependency-path: web/package-lock.json}
+      - run: npm ci
+      - run: npm test
+      - run: npm run build   # also type-checks
